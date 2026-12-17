@@ -4,6 +4,8 @@ import logging
 import sys
 import atexit
 import json
+import math
+import re
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -23,6 +25,7 @@ from telegram.ext import (
 )
 
 import database
+import teacher_registry
 from database import (
     init_db, get_balances, get_credit_analysis, confirm_session, get_confirmation,
     get_confirmation_for_occurrence,
@@ -36,7 +39,7 @@ from timetable import (
     next_occurrence_date, confirmation_matches_timetable_date,
 )
 from makeup import (
-    deliver_due_makeup_reminders, reminder_scheduler, notify_cancelled_groups,
+    deliver_due_makeup_reminders, notify_pending_cancelled_groups, notify_cancelled_groups,
     broadcast_scheduled_makeup,
 )
 from lesson_tracker import (
@@ -68,6 +71,12 @@ def _numeric_chat_id(value, label, optional=True):
         return int(value)
     except (TypeError, ValueError) as exc:
         raise RuntimeError(f"{label} must be a numeric Telegram ID.") from exc
+
+
+ADMIN_TELEGRAM_ID = _numeric_chat_id(
+    os.getenv("ADMIN_TELEGRAM_ID") or "7408590806",
+    "ADMIN_TELEGRAM_ID", optional=False,
+)
 
 
 def _load_teacher_profiles():
@@ -120,19 +129,6 @@ def _load_teacher_profiles():
             },
         }
 
-    allowlist = os.getenv("AUTHORIZED_TEACHER_IDS", "").strip()
-    if allowlist:
-        allowed_ids = {
-            _numeric_chat_id(value.strip(), "AUTHORIZED_TEACHER_IDS entry", optional=False)
-            for value in allowlist.split(",") if value.strip()
-        }
-        profiles = {teacher_id: p for teacher_id, p in profiles.items() if teacher_id in allowed_ids}
-        missing_profiles = allowed_ids - profiles.keys()
-        if missing_profiles:
-            logging.getLogger(__name__).warning(
-                "Authorized Telegram IDs without profiles are blocked: %s", ", ".join(map(str, sorted(missing_profiles)))
-            )
-
     database_owners = {}
     for teacher_id, profile in profiles.items():
         profile["telegram_id"] = teacher_id
@@ -159,10 +155,6 @@ def _load_teacher_profiles():
             if (timetable_course == wanted_course or timetable_title == wanted_title
                     or timetable_title.startswith(wanted_title + " (")):
                 profile["regular_sessions"].append(item)
-        if not profile["regular_sessions"]:
-            raise RuntimeError(
-                f"Teacher {teacher_id}'s course_name does not match any course in {schedule_path}."
-            )
         profile["database_path"] = Path(profile.get("database_path", f"data/teachers/{teacher_id}.sqlite3"))
         if not profile["database_path"].is_absolute():
             profile["database_path"] = BASE_DIR / profile["database_path"]
@@ -200,14 +192,58 @@ def _load_teacher_profiles():
             value < 0 for value in profile["initial_balances"].values()
         ):
             raise RuntimeError(f"Teacher {teacher_id} credit_hours must contain nonnegative A and B values.")
-    if not profiles:
-        raise RuntimeError(
-            "No teacher profiles are configured. Set TEACHER_TELEGRAM_ID or add entries to data/teacher_profiles.json."
-        )
     return profiles
 
 
 TEACHER_PROFILES = _load_teacher_profiles()
+
+
+def _profile_from_account(account):
+    """Resolve an approved registry account to an isolated runtime workspace."""
+    teacher_id = int(account["telegram_id"])
+    configured = TEACHER_PROFILES.get(teacher_id)
+    if configured:
+        return configured
+    course_name = account["course_name"]
+    timezone = os.getenv("TIMEZONE", "Africa/Addis_Ababa")
+    try:
+        ZoneInfo(timezone)
+    except Exception as exc:
+        raise RuntimeError("TIMEZONE is not a valid IANA time zone.") from exc
+    schedule_path = BASE_DIR / "data" / "timetable.json"
+    schedule_data = load_timetable(schedule_path)
+    wanted = " ".join(str(course_name).casefold().split())
+    wanted_title = wanted.split("(", 1)[0].strip()
+    regular_sessions = []
+    for item in schedule_data:
+        course = " ".join(str(item.get("course", "")).casefold().split())
+        title = course.split("(", 1)[0].strip()
+        if course == wanted or title == wanted_title or title.startswith(wanted_title + " ("):
+            regular_sessions.append(item)
+    return {
+        "telegram_id": teacher_id,
+        "name": account["name"],
+        "course_name": course_name,
+        "schedule_path": schedule_path,
+        "schedule_data": schedule_data,
+        "regular_sessions": regular_sessions,
+        "database_path": (BASE_DIR / "data" / "teachers" / f"{teacher_id}.sqlite3").resolve(),
+        "timezone": timezone,
+        "section_group_ids": {
+            section: _numeric_chat_id(
+                os.getenv(f"TELEGRAM_GROUP_ID_{section}")
+                or (os.getenv("TELEGRAM_GROUP_ID") if section == "A" else None),
+                f"Teacher {teacher_id} Section {section} group ID",
+            )
+            for section in ("A", "B")
+        },
+        "student_group_chat_id": _numeric_chat_id(
+            os.getenv("STUDENT_GROUP_CHAT_ID"), f"Teacher {teacher_id} student group ID"
+        ),
+        "initial_balances": {
+            section: float(account["credit_hours"][section]) for section in ("A", "B")
+        },
+    }
 
 
 def current_profile():
@@ -243,15 +279,25 @@ def current_student_group():
 
 async def _dispatch_for_teacher(handler, update, context):
     user = update.effective_user
-    profile = TEACHER_PROFILES.get(user.id) if user else None
-    if profile is None:
+    account = teacher_registry.get_teacher(user.id) if user else None
+    if not account or account["status"] != "approved":
         message = update.effective_message
         query = update.callback_query
+        status = account["status"] if account else None
+        if status == "pending":
+            denial = "⏳ Your teacher registration is waiting for admin approval."
+        elif status == "suspended":
+            denial = "🔒 Teacher access is currently suspended. Contact the ClassFlow admin."
+        elif status == "rejected":
+            denial = "ℹ️ Your previous teacher registration was declined. Use /register to submit a new request."
+        else:
+            denial = "🔒 Register as a teacher and wait for admin approval before using ClassFlow."
         if query:
-            await query.answer("🔒 This bot is available to configured teachers only.", show_alert=True)
+            await query.answer(denial, show_alert=True)
         elif message:
-            await message.reply_text("🔒 Your Telegram account is not configured as a ClassFlow teacher.")
+            await message.reply_text(denial)
         return
+    profile = _profile_from_account(account)
     token = _ACTIVE_TEACHER.set(profile)
     try:
         with database.use_database(profile["database_path"]):
@@ -334,7 +380,8 @@ def _release_process_lock():
 
 def is_teacher(update: Update) -> bool:
     user = update.effective_user
-    return bool(user and user.id in TEACHER_PROFILES)
+    profile = _ACTIVE_TEACHER.get()
+    return bool(user and profile and user.id == profile["telegram_id"])
 
 def main_keyboard():
     return InlineKeyboardMarkup([
@@ -371,6 +418,336 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # teacher's private chat. Retry those known-undelivered reminders now.
         reset_forbidden_makeup_reminders()
         await deliver_due_makeup_reminders(context.application, current_teacher_id(), current_timezone())
+
+
+def _registration_keyboard():
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📝 Register as a Teacher", callback_data="register:start")
+    ]])
+
+
+async def start_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.effective_message
+    user = update.effective_user
+    chat = update.effective_chat
+    if not message or not user:
+        return
+    account = teacher_registry.get_teacher(user.id)
+    if account and account["status"] == "approved":
+        await start(update, context)
+    elif account and account["status"] == "pending":
+        await message.reply_text("⏳ Your teacher registration is waiting for admin approval.")
+    elif account and account["status"] == "suspended":
+        await message.reply_text("🔒 Teacher access is currently suspended. Contact the ClassFlow admin.")
+    else:
+        if not chat or chat.type != "private":
+            await message.reply_text("💬 Open a private chat with ClassFlow to register as a teacher.")
+            return
+        await message.reply_text(
+            "🎓 Welcome to ClassFlow. Teacher access requires admin approval.\n"
+            "Students and other users cannot confirm classes or send group notifications.",
+            reply_markup=_registration_keyboard(),
+        )
+
+
+async def begin_teacher_registration(message, user, context):
+    if not message or not user:
+        return
+    chat = message.chat
+    if not chat or chat.type != "private":
+        await message.reply_text("💬 Please continue registration in a private chat with ClassFlow.")
+        return
+    existing = teacher_registry.get_teacher(user.id)
+    if existing and existing["status"] == "approved":
+        await message.reply_text("✅ Your teacher dashboard is already active. Send /start to open it.")
+        return
+    if existing and existing["status"] == "pending":
+        await message.reply_text("⏳ Your application is already waiting for admin approval.")
+        return
+    if existing and existing["status"] == "suspended":
+        await message.reply_text("🔒 Your access is suspended. Contact the ClassFlow admin.")
+        return
+    context.user_data["teacher_registration"] = {"step": "name"}
+    await message.reply_text("📝 Teacher registration · Step 1 of 4\nEnter your full name:")
+
+
+async def register_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await begin_teacher_registration(update.effective_message, update.effective_user, context)
+
+
+async def handle_registration_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data.get("teacher_registration")
+    message = update.effective_message
+    user = update.effective_user
+    if not state or not message or not user:
+        return False
+    if not update.effective_chat or update.effective_chat.type != "private":
+        await message.reply_text("💬 Please enter registration details in a private chat.")
+        return True
+    value = (message.text or "").strip()
+    step = state["step"]
+    if step == "name":
+        if not 2 <= len(value) <= 80:
+            await message.reply_text("Please enter a name between 2 and 80 characters:")
+            return True
+        state["name"] = value
+        state["step"] = "course"
+        await message.reply_text("📘 Step 2 of 4\nEnter the course name as it appears in your timetable:")
+        return True
+    if step == "course":
+        if not 2 <= len(value) <= 120:
+            await message.reply_text("Please enter a course name between 2 and 120 characters:")
+            return True
+        state["course_name"] = value
+        state["step"] = "phone"
+        await message.reply_text("📱 Step 3 of 4\nEnter a phone number where the admin can reach you:")
+        return True
+    if step == "phone":
+        compact_phone = re.sub(r"[\s().-]", "", value)
+        if not re.fullmatch(r"\+?[0-9]{7,18}", compact_phone):
+            await message.reply_text("Enter a valid phone number, including country code if possible:")
+            return True
+        state["phone"] = value
+        state["step"] = "credits"
+        await message.reply_text(
+            "💳 Step 4 of 4\nEnter starting credit hours for Sections A and B, separated by a comma.\n"
+            "Example: 3,3"
+        )
+        return True
+
+    pieces = [part.strip() for part in re.split(r"[,/]", value)]
+    if len(pieces) == 1:
+        pieces *= 2
+    try:
+        credits = {section: float(amount) for section, amount in zip(("A", "B"), pieces, strict=True)}
+    except (ValueError, TypeError):
+        await message.reply_text("Enter two numbers such as 3,3 (Section A hours, Section B hours):")
+        return True
+    if any(not math.isfinite(hours) or hours < 0 for hours in credits.values()):
+        await message.reply_text("Credit hours must be finite, nonnegative numbers. Try again:")
+        return True
+
+    status, account = teacher_registry.submit_registration(
+        user.id, state["name"], state["course_name"], state["phone"], credits
+    )
+    context.user_data.pop("teacher_registration", None)
+    if status == "approved":
+        await message.reply_text("✅ Your account is already approved. Send /start to open your dashboard.")
+        return True
+    if status == "pending":
+        admin_text = (
+            "🆕 Teacher registration awaiting review\n\n"
+            f"👤 Name: {account['name']}\n"
+            f"🆔 Telegram ID: {account['telegram_id']}\n"
+            f"📘 Course: {account['course_name']}\n"
+            f"📱 Phone: {account['phone']}\n"
+            f"💳 Credits: Section A {credits['A']:g} · Section B {credits['B']:g}"
+        )
+        admin_notified = True
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_TELEGRAM_ID,
+                text=admin_text,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Approve", callback_data=f"admin:approve:{user.id}"),
+                    InlineKeyboardButton("❌ Reject", callback_data=f"admin:reject:{user.id}"),
+                ]]),
+            )
+        except TelegramError as exc:
+            admin_notified = False
+            logging.getLogger(__name__).warning(
+                "Admin registration alert could not be delivered (%s); request remains pending.",
+                type(exc).__name__,
+            )
+        await message.reply_text(
+            "⏳ Your registration is saved and the admin has been notified. I’ll message you after review."
+            if admin_notified else
+            "⏳ Your registration is saved as pending, but Telegram could not notify the admin. "
+            "The admin can still review it with /admin."
+        )
+        return True
+    if status == "suspended":
+        await message.reply_text("🔒 Your teacher access is suspended. Contact the admin to restore it.")
+    else:
+        await message.reply_text("⏳ Your registration is already under review.")
+    return True
+
+
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await handle_registration_text(update, context):
+        return
+    user = update.effective_user
+    account = teacher_registry.get_teacher(user.id) if user else None
+    if account and account["status"] == "approved":
+        await plan_makeup_text(update, context)
+    elif update.effective_message:
+        await update.effective_message.reply_text("Use /start to register or check your ClassFlow access.")
+
+
+def _admin_dashboard_content(page=0):
+    pending_page_size = 5
+    approved_page_size = 8
+    counts = teacher_registry.teacher_counts()
+    pending = teacher_registry.list_teachers("pending")
+    approved = teacher_registry.list_teachers("approved")
+    page = max(0, int(page))
+    pending_pages = max(1, (len(pending) + pending_page_size - 1) // pending_page_size)
+    approved_pages = max(1, (len(approved) + approved_page_size - 1) // approved_page_size)
+    page = min(page, max(pending_pages, approved_pages) - 1)
+    lines = [
+        "🔐 ClassFlow Admin Dashboard",
+        f"⏳ Pending teachers: {counts.get('pending', 0)}",
+        f"✅ Approved teachers: {counts.get('approved', 0)}",
+        f"⏸️ Suspended teachers: {counts.get('suspended', 0)}",
+        "",
+        f"Pending requests · page {min(page + 1, pending_pages)}/{pending_pages}:",
+    ]
+    rows = []
+    for account in pending[page * pending_page_size:(page + 1) * pending_page_size]:
+        lines.append(
+            f"• {account['name']} · {account['course_name']} · ID {account['telegram_id']} · "
+            f"Phone {account['phone']} · A {account['credit_hours']['A']:g}/B {account['credit_hours']['B']:g} hrs"
+        )
+        rows.append([
+            InlineKeyboardButton(f"✅ {account['name'][:24]}", callback_data=f"admin:approve:{account['telegram_id']}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"admin:reject:{account['telegram_id']}"),
+        ])
+    if not pending:
+        lines.append("No pending requests.")
+    lines.extend(["", f"Approved teachers · page {min(page + 1, approved_pages)}/{approved_pages}:"])
+    for account in approved[page * approved_page_size:(page + 1) * approved_page_size]:
+        lines.append(f"• {account['name']} · {account['course_name']} · ID {account['telegram_id']}")
+        rows.append([InlineKeyboardButton(
+            f"⏸️ Suspend {account['name'][:32]}",
+            callback_data=f"admin:suspend:{account['telegram_id']}",
+        )])
+    if not approved:
+        lines.append("No approved teachers.")
+    if max(pending_pages, approved_pages) > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"admin:page:{page - 1}"))
+        if page + 1 < max(pending_pages, approved_pages):
+            nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"admin:page:{page + 1}"))
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🔄 Refresh", callback_data="admin:refresh")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user, message, chat = update.effective_user, update.effective_message, update.effective_chat
+    if not user or user.id != ADMIN_TELEGRAM_ID:
+        if message:
+            await message.reply_text("🔒 Admin access only.")
+        return
+    if not chat or chat.type != "private":
+        await message.reply_text("💬 Open a private chat with ClassFlow and send /admin.")
+        return
+    context.user_data["admin_page"] = 0
+    text, markup = _admin_dashboard_content()
+    await message.reply_text(text, reply_markup=markup)
+
+
+async def handle_registration_callback(query, context):
+    if not query.data or not query.data.startswith("register:"):
+        return False
+    await query.answer()
+    if query.data == "register:start":
+        await begin_teacher_registration(query.message, query.from_user, context)
+    elif query.data == "register:cancel":
+        context.user_data.pop("teacher_registration", None)
+        await query.edit_message_text("Registration cancelled. Send /start whenever you’re ready.")
+    return True
+
+
+async def handle_admin_callback(query, context):
+    if not query.data or not query.data.startswith("admin:"):
+        return False
+    if not query.from_user or query.from_user.id != ADMIN_TELEGRAM_ID:
+        await query.answer("🔒 Admin access only.", show_alert=True)
+        return True
+    if not query.message or query.message.chat.type != "private":
+        await query.answer("Open /admin in a private chat to manage teacher access.", show_alert=True)
+        return True
+    await query.answer()
+    parts = query.data.split(":")
+    action = parts[1]
+    try:
+        page = max(0, int(parts[2])) if action == "page" and len(parts) == 3 else 0
+    except ValueError:
+        page = 0
+    notice = ""
+    if action in {"approve", "reject", "suspend"} and len(parts) == 3:
+        try:
+            teacher_id = int(parts[2])
+        except ValueError:
+            await query.answer("Invalid teacher ID.", show_alert=True)
+            return True
+        account = teacher_registry.get_teacher(teacher_id)
+        if not account:
+            notice = "That teacher account no longer exists."
+        elif action == "approve":
+            profile = _profile_from_account(account)
+            with database.use_database(profile["database_path"]):
+                init_db(profile["initial_balances"])
+            changed, account = teacher_registry.approve_teacher(teacher_id)
+            if changed:
+                notice = f"Approved {account['name']}."
+                try:
+                    await context.bot.send_message(
+                        chat_id=teacher_id,
+                        text=(
+                            f"✅ Your ClassFlow teacher account is approved, {account['name']}!\n"
+                            f"📘 Course: {account['course_name']}\n"
+                            "Send /start to open your personal dashboard."
+                        ),
+                    )
+                except TelegramError:
+                    notice += " They need to start a private chat with the bot before a private notice can be delivered."
+            else:
+                notice = "That request is no longer pending."
+        elif action == "reject":
+            changed, account = teacher_registry.reject_teacher(teacher_id)
+            if changed:
+                notice = f"Rejected {account['name']}'s request."
+                try:
+                    await context.bot.send_message(
+                        chat_id=teacher_id,
+                        text="ℹ️ Your ClassFlow teacher registration was not approved. You may contact the admin for details.",
+                    )
+                except TelegramError:
+                    notice += " Telegram could not deliver the private notice."
+            else:
+                notice = "That request is no longer pending."
+        else:
+            changed, account = teacher_registry.suspend_teacher(teacher_id)
+            if changed:
+                notice = f"Suspended {account['name']}'s teacher access."
+                try:
+                    await context.bot.send_message(
+                        chat_id=teacher_id,
+                        text="🔒 Your ClassFlow teacher access has been suspended. Contact the admin if you think this is a mistake.",
+                    )
+                except TelegramError:
+                    notice += " Telegram could not deliver the private notice."
+            else:
+                notice = "That teacher is no longer approved."
+    elif action not in {"refresh", "page"}:
+        notice = "Unknown admin action."
+    text, markup = _admin_dashboard_content(page)
+    if notice:
+        text = f"{notice}\n\n{text}"
+    await edit_message_if_changed(query, text, reply_markup=markup)
+    return True
+
+
+async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if await handle_registration_callback(query, context):
+        return
+    if await handle_admin_callback(query, context):
+        return
+    await callback(update, context)
 
 async def show_cancellation_choices(query):
     now = datetime.now(ZoneInfo(current_timezone()))
@@ -616,6 +993,13 @@ async def group_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def begin_confirmation(query, context):
     days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     available_days = sorted({s["day"] for s in current_regular_sessions()}, key=lambda d: days.index(d) if d in days else 99)
+    if not available_days:
+        await query.edit_message_text(
+            f"📘 No timetable entries match {current_profile()['course_name']}. "
+            "The admin must add this course to the timetable before regular classes can be confirmed.",
+            reply_markup=main_keyboard(),
+        )
+        return
     keyboard = [[InlineKeyboardButton(f"📅 {day}", callback_data=f"confirm:day:{day}")] for day in available_days]
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="confirm:cancel")])
     await query.edit_message_text(
@@ -1161,25 +1545,31 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("chapter_add", None)
     await update.message.reply_text("✅ Current action cancelled.", reply_markup=main_keyboard())
 
-async def _run_profile_reminders(application, profile):
-    token = _ACTIVE_TEACHER.set(profile)
-    try:
-        with database.use_database(profile["database_path"]):
-            await reminder_scheduler(
-                application, profile["telegram_id"], profile["timezone"],
-                section_group_ids=profile["section_group_ids"],
-            )
-    finally:
-        _ACTIVE_TEACHER.reset(token)
-
-
 async def start_makeup_reminder_task(application: Application):
+    async def run_all_teacher_reminders():
+        while True:
+            for account in teacher_registry.list_teachers("approved"):
+                try:
+                    profile = _profile_from_account(account)
+                    token = _ACTIVE_TEACHER.set(profile)
+                    try:
+                        with database.use_database(profile["database_path"]):
+                            await notify_pending_cancelled_groups(
+                                application.bot, profile["section_group_ids"], profile["timezone"]
+                            )
+                            await deliver_due_makeup_reminders(
+                                application, profile["telegram_id"], profile["timezone"]
+                            )
+                    finally:
+                        _ACTIVE_TEACHER.reset(token)
+                except Exception as exc:
+                    logging.getLogger(__name__).error(
+                        "Makeup reminder check failed (%s).", type(exc).__name__
+                    )
+            await asyncio.sleep(60)
+
     application.bot_data["makeup_reminder_tasks"] = [
-        asyncio.create_task(
-            _run_profile_reminders(application, profile),
-            name=f"classflow-makeup-reminders-{teacher_id}",
-        )
-        for teacher_id, profile in TEACHER_PROFILES.items()
+        asyncio.create_task(run_all_teacher_reminders(), name="classflow-makeup-reminders")
     ]
 
 async def stop_makeup_reminder_task(application: Application):
@@ -1216,6 +1606,11 @@ def main():
     try:
         _acquire_process_lock()
         atexit.register(_release_process_lock)
+        teacher_registry.init_registry()
+        for teacher_id, profile in TEACHER_PROFILES.items():
+            teacher_registry.add_configured_teacher(
+                teacher_id, profile["name"], profile["course_name"], profile["initial_balances"]
+            )
         for profile in TEACHER_PROFILES.values():
             with database.use_database(profile["database_path"]):
                 init_db(profile["initial_balances"])
@@ -1226,14 +1621,16 @@ def main():
             .post_shutdown(stop_makeup_reminder_task)
             .build()
         )
-        app.add_handler(CommandHandler("start", start))
+        app.add_handler(CommandHandler("start", start_router))
+        app.add_handler(CommandHandler("register", register_command))
+        app.add_handler(CommandHandler("admin", admin_command))
         app.add_handler(CommandHandler("cancel", cancel))
         app.add_handler(CommandHandler("makeups", makeups_command))
         app.add_handler(CommandHandler("myid", my_id))
         app.add_handler(CommandHandler("groupid", group_id))
         app.add_handler(MessageHandler(filters.Document.ALL, syllabus_document_upload))
-        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, plan_makeup_text))
-        app.add_handler(CallbackQueryHandler(callback))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+        app.add_handler(CallbackQueryHandler(callback_router))
         print("ClassFlow Confirm Regular Class module is running.", flush=True)
         from telegram.error import Conflict
         try:
