@@ -3,6 +3,9 @@ import asyncio
 import logging
 import sys
 import atexit
+import json
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -19,6 +22,7 @@ from telegram.ext import (
     MessageHandler, filters,
 )
 
+import database
 from database import (
     init_db, get_balances, get_credit_analysis, confirm_session, get_confirmation,
     get_confirmation_for_occurrence,
@@ -28,7 +32,7 @@ from database import (
     reset_forbidden_makeup_reminders,
 )
 from timetable import (
-    load_timetable, get_regular_sessions, find_conflicts,
+    load_timetable, find_conflicts,
     next_occurrence_date, confirmation_matches_timetable_date,
 )
 from makeup import (
@@ -51,44 +55,233 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-TEACHER_TELEGRAM_ID = os.getenv("TEACHER_TELEGRAM_ID")
-SECTION_GROUP_IDS = {
-    "A": os.getenv("TELEGRAM_GROUP_ID_A") or os.getenv("TELEGRAM_GROUP_ID"),
-    "B": os.getenv("TELEGRAM_GROUP_ID_B"),
-}
-TIMEZONE = os.getenv("TIMEZONE", "Africa/Addis_Ababa")
-STUDENT_GROUP_CHAT_ID = os.getenv("STUDENT_GROUP_CHAT_ID")
-try:
-    STUDENT_GROUP_CHAT_ID = int(STUDENT_GROUP_CHAT_ID) if STUDENT_GROUP_CHAT_ID else None
-except ValueError as exc:
-    raise RuntimeError("STUDENT_GROUP_CHAT_ID must be a numeric Telegram chat ID.") from exc
-
-try:
-    ZoneInfo(TIMEZONE)
-except Exception as exc:
-    raise RuntimeError(f"TIMEZONE is not a valid IANA time zone: {TIMEZONE}") from exc
-
-if TEACHER_TELEGRAM_ID:
-    try:
-        TEACHER_TELEGRAM_ID = int(TEACHER_TELEGRAM_ID)
-    except ValueError as exc:
-        raise RuntimeError("TEACHER_TELEGRAM_ID must be a Telegram numeric user ID.") from exc
-else:
-    raise RuntimeError("TEACHER_TELEGRAM_ID is missing. Set the teacher's personal Telegram user ID in .env.")
-
-for section, group_id in SECTION_GROUP_IDS.items():
-    try:
-        SECTION_GROUP_IDS[section] = int(group_id) if group_id else None
-    except ValueError as exc:
-        raise RuntimeError(f"TELEGRAM_GROUP_ID_{section} must be a numeric Telegram group ID.") from exc
-
 if not BOT_TOKEN or BOT_TOKEN == "put_your_new_bot_token_here":
     raise RuntimeError("BOT_TOKEN is missing. Copy .env.example to .env and set it.")
 
-SCHEDULE_PATH = BASE_DIR / "data" / "timetable.json"
-SCHEDULE = load_timetable(SCHEDULE_PATH)
-if not SCHEDULE:
-    raise RuntimeError(f"{SCHEDULE_PATH} has no schedule entries. Add the verified timetable first.")
+_ACTIVE_TEACHER = ContextVar("classflow_active_teacher", default=None)
+
+
+def _numeric_chat_id(value, label, optional=True):
+    if value in (None, "") and optional:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"{label} must be a numeric Telegram ID.") from exc
+
+
+def _load_teacher_profiles():
+    """Build configured profiles from a JSON registry plus the legacy .env teacher."""
+    profiles = {}
+    profile_file = Path(os.getenv("TEACHER_PROFILES_PATH", "data/teacher_profiles.json"))
+    if not profile_file.is_absolute():
+        profile_file = BASE_DIR / profile_file
+    if profile_file.exists():
+        try:
+            raw_profiles = json.loads(profile_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Could not read teacher profiles from {profile_file}.") from exc
+        if not isinstance(raw_profiles, dict):
+            raise RuntimeError("Teacher profile registry must be a JSON object keyed by Telegram user ID.")
+        for raw_id, details in raw_profiles.items():
+            if str(raw_id).startswith("REPLACE_WITH_"):
+                continue
+            teacher_id = _numeric_chat_id(raw_id, "Teacher Telegram user ID", optional=False)
+            if not isinstance(details, dict):
+                raise RuntimeError(f"Teacher profile {teacher_id} must be a JSON object.")
+            missing_fields = [field for field in ("name", "course_name") if not str(details.get(field, "")).strip()]
+            if not details.get("credit_hours") and not details.get("initial_balances"):
+                missing_fields.append("credit_hours")
+            if missing_fields:
+                raise RuntimeError(
+                    f"Teacher profile {teacher_id} needs these fields: {', '.join(missing_fields)}."
+                )
+            profiles[teacher_id] = dict(details)
+
+    legacy_raw_id = os.getenv("TEACHER_TELEGRAM_ID")
+    if legacy_raw_id:
+        legacy_id = _numeric_chat_id(legacy_raw_id, "TEACHER_TELEGRAM_ID", optional=False)
+        legacy = profiles.get(legacy_id, {})
+        profiles[legacy_id] = {
+            **legacy,
+            "name": legacy.get("name") or os.getenv("TEACHER_NAME", "Teacher"),
+            "course_name": legacy.get("course_name") or os.getenv("TEACHER_COURSE_NAME", "System Analysis and Design"),
+            "schedule": legacy.get("schedule") or "data/timetable.json",
+            "database_path": legacy.get("database_path") or "data/classflow.sqlite3",
+            "timezone": legacy.get("timezone") or os.getenv("TIMEZONE", "Africa/Addis_Ababa"),
+            "section_group_ids": legacy.get("section_group_ids") or {
+                "A": os.getenv("TELEGRAM_GROUP_ID_A") or os.getenv("TELEGRAM_GROUP_ID"),
+                "B": os.getenv("TELEGRAM_GROUP_ID_B"),
+            },
+            "student_group_chat_id": legacy.get("student_group_chat_id", os.getenv("STUDENT_GROUP_CHAT_ID", "")),
+            "initial_balances": legacy.get("initial_balances") or {
+                "A": float(os.getenv("INITIAL_CREDITS_A", "64")),
+                "B": float(os.getenv("INITIAL_CREDITS_B", "64")),
+            },
+        }
+
+    allowlist = os.getenv("AUTHORIZED_TEACHER_IDS", "").strip()
+    if allowlist:
+        allowed_ids = {
+            _numeric_chat_id(value.strip(), "AUTHORIZED_TEACHER_IDS entry", optional=False)
+            for value in allowlist.split(",") if value.strip()
+        }
+        profiles = {teacher_id: p for teacher_id, p in profiles.items() if teacher_id in allowed_ids}
+        missing_profiles = allowed_ids - profiles.keys()
+        if missing_profiles:
+            logging.getLogger(__name__).warning(
+                "Authorized Telegram IDs without profiles are blocked: %s", ", ".join(map(str, sorted(missing_profiles)))
+            )
+
+    database_owners = {}
+    for teacher_id, profile in profiles.items():
+        profile["telegram_id"] = teacher_id
+        profile.setdefault("name", f"Teacher {teacher_id}")
+        profile.setdefault("course_name", "Set this teacher's course name in teacher_profiles.json")
+        profile.setdefault("timezone", "Africa/Addis_Ababa")
+        try:
+            ZoneInfo(profile["timezone"])
+        except Exception as exc:
+            raise RuntimeError(f"Teacher {teacher_id} has an invalid IANA timezone.") from exc
+        schedule_path = Path(profile.get("schedule", "data/timetable.json"))
+        if not schedule_path.is_absolute():
+            schedule_path = BASE_DIR / schedule_path
+        profile["schedule_path"] = schedule_path
+        profile["schedule_data"] = load_timetable(schedule_path)
+        if not profile["schedule_data"]:
+            raise RuntimeError(f"Teacher {teacher_id}'s timetable {schedule_path} has no schedule entries.")
+        wanted_course = " ".join(str(profile["course_name"]).casefold().split())
+        wanted_title = wanted_course.split("(", 1)[0].strip()
+        profile["regular_sessions"] = []
+        for item in profile["schedule_data"]:
+            timetable_course = " ".join(str(item.get("course", "")).casefold().split())
+            timetable_title = timetable_course.split("(", 1)[0].strip()
+            if (timetable_course == wanted_course or timetable_title == wanted_title
+                    or timetable_title.startswith(wanted_title + " (")):
+                profile["regular_sessions"].append(item)
+        if not profile["regular_sessions"]:
+            raise RuntimeError(
+                f"Teacher {teacher_id}'s course_name does not match any course in {schedule_path}."
+            )
+        profile["database_path"] = Path(profile.get("database_path", f"data/teachers/{teacher_id}.sqlite3"))
+        if not profile["database_path"].is_absolute():
+            profile["database_path"] = BASE_DIR / profile["database_path"]
+        profile["database_path"] = profile["database_path"].resolve()
+        if profile["database_path"] in database_owners:
+            raise RuntimeError(
+                f"Teachers {database_owners[profile['database_path']]} and {teacher_id} cannot share a database file."
+            )
+        database_owners[profile["database_path"]] = teacher_id
+        configured_groups = profile.get("section_group_ids") or {}
+        profile["section_group_ids"] = {
+            section: _numeric_chat_id(
+                configured_groups.get(section)
+                or os.getenv(f"TELEGRAM_GROUP_ID_{section}")
+                or (os.getenv("TELEGRAM_GROUP_ID") if section == "A" else None),
+                f"Teacher {teacher_id} Section {section} group ID",
+            )
+            for section in ("A", "B")
+        }
+        profile["student_group_chat_id"] = _numeric_chat_id(
+            profile.get("student_group_chat_id") or os.getenv("STUDENT_GROUP_CHAT_ID"),
+            f"Teacher {teacher_id} student group ID",
+        )
+        credit_hours = profile.get("credit_hours")
+        if isinstance(credit_hours, (int, float)):
+            initial_balances = {"A": credit_hours, "B": credit_hours}
+        elif isinstance(credit_hours, dict):
+            initial_balances = credit_hours
+        else:
+            initial_balances = profile.get("initial_balances") or {"A": 64, "B": 64}
+        profile["initial_balances"] = {
+            section: float(hours) for section, hours in initial_balances.items()
+        }
+        if set(profile["initial_balances"]) != {"A", "B"} or any(
+            value < 0 for value in profile["initial_balances"].values()
+        ):
+            raise RuntimeError(f"Teacher {teacher_id} credit_hours must contain nonnegative A and B values.")
+    if not profiles:
+        raise RuntimeError(
+            "No teacher profiles are configured. Set TEACHER_TELEGRAM_ID or add entries to data/teacher_profiles.json."
+        )
+    return profiles
+
+
+TEACHER_PROFILES = _load_teacher_profiles()
+
+
+def current_profile():
+    profile = _ACTIVE_TEACHER.get()
+    if profile is None:
+        raise RuntimeError("No teacher profile is active for this update.")
+    return profile
+
+
+def current_teacher_id():
+    return current_profile()["telegram_id"]
+
+
+def current_schedule():
+    return current_profile()["schedule_data"]
+
+
+def current_regular_sessions():
+    return current_profile()["regular_sessions"]
+
+
+def current_timezone():
+    return current_profile()["timezone"]
+
+
+def current_groups():
+    return current_profile()["section_group_ids"]
+
+
+def current_student_group():
+    return current_profile()["student_group_chat_id"]
+
+
+async def _dispatch_for_teacher(handler, update, context):
+    user = update.effective_user
+    profile = TEACHER_PROFILES.get(user.id) if user else None
+    if profile is None:
+        message = update.effective_message
+        query = update.callback_query
+        if query:
+            await query.answer("🔒 This bot is available to configured teachers only.", show_alert=True)
+        elif message:
+            await message.reply_text("🔒 Your Telegram account is not configured as a ClassFlow teacher.")
+        return
+    token = _ACTIVE_TEACHER.set(profile)
+    try:
+        with database.use_database(profile["database_path"]):
+            return await handler(update, context)
+    finally:
+        _ACTIVE_TEACHER.reset(token)
+
+
+def teacher_only(handler):
+    @wraps(handler)
+    async def wrapped(update, context):
+        return await _dispatch_for_teacher(handler, update, context)
+    return wrapped
+
+
+def _teacher_dashboard_text(profile):
+    balances = get_balances()
+    analysis_a = get_credit_analysis("A", profile["initial_balances"].get("A", 64))
+    analysis_b = get_credit_analysis("B", profile["initial_balances"].get("B", 64))
+    return (
+        f"🎓 Welcome, {profile['name']}!\n"
+        f"📘 Course: {profile['course_name']}\n\n"
+        f"💳 Credit hours\n🅰️ Section A: {balances.get('A', 0):g} remaining / "
+        f"{profile['initial_balances'].get('A', 0):g} starting\n"
+        f"🅱️ Section B: {balances.get('B', 0):g} remaining / "
+        f"{profile['initial_balances'].get('B', 0):g} starting\n\n"
+        f"📊 Confirmed sessions\n🅰️ Section A: {analysis_a['active_sessions']}\n"
+        f"🅱️ Section B: {analysis_b['active_sessions']}\n\n"
+        "Choose an action:"
+    )
 
 try:
     SYLLABUS_MAX_UPLOAD_MB = int(os.getenv("SYLLABUS_MAX_UPLOAD_MB", "10"))
@@ -141,7 +334,7 @@ def _release_process_lock():
 
 def is_teacher(update: Update) -> bool:
     user = update.effective_user
-    return bool(user and user.id == TEACHER_TELEGRAM_ID)
+    return bool(user and user.id in TEACHER_PROFILES)
 
 def main_keyboard():
     return InlineKeyboardMarkup([
@@ -159,16 +352,14 @@ async def edit_message_if_changed(query, text, reply_markup=None):
         if "Message is not modified" not in str(exc):
             raise
 
+@teacher_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_teacher(update):
-        await update.message.reply_text("🔒 Sorry, this bot is for the authorized teacher only.")
-        return
     context.user_data.pop("chapter_upload", None)
     context.user_data.pop("chapter_add", None)
     context.user_data.pop("course_edit", None)
     context.user_data.pop("course_material_upload", None)
     await update.message.reply_text(
-        "🎓 ClassFlow\nChoose an action:",
+        _teacher_dashboard_text(current_profile()),
         reply_markup=main_keyboard()
     )
     if update.effective_chat and update.effective_chat.type != "private":
@@ -179,16 +370,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # A Forbidden response before /start means Telegram had not opened the
         # teacher's private chat. Retry those known-undelivered reminders now.
         reset_forbidden_makeup_reminders()
-        await deliver_due_makeup_reminders(context.application, TEACHER_TELEGRAM_ID, TIMEZONE)
+        await deliver_due_makeup_reminders(context.application, current_teacher_id(), current_timezone())
 
 async def show_cancellation_choices(query):
-    now = datetime.now(ZoneInfo(TIMEZONE))
+    now = datetime.now(ZoneInfo(current_timezone()))
     today = now.date()
     occurrences = []
     for offset in range(15):
         occurrence_date = today + timedelta(days=offset)
         day = occurrence_date.strftime("%A")
-        for session in get_regular_sessions(SCHEDULE):
+        for session in current_regular_sessions():
             if session["day"] != day or get_makeup_occurrence(session["id"], occurrence_date.isoformat()):
                 continue
             end_at = datetime.combine(occurrence_date, datetime.strptime(session["end"], "%H:%M").time(), tzinfo=now.tzinfo)
@@ -200,7 +391,7 @@ async def show_cancellation_choices(query):
     if not occurrences:
         await edit_message_if_changed(
             query,
-            "✅ There are no upcoming System Analysis and Design occurrences available to cancel.",
+            f"✅ There are no upcoming {current_profile()['course_name']} occurrences available to cancel.",
             reply_markup=main_keyboard()
         )
         return
@@ -231,6 +422,7 @@ async def show_makeup_obligations(query):
         reply_markup=InlineKeyboardMarkup(buttons)
     )
 
+@teacher_only
 async def makeups_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_teacher(update):
         await update.effective_message.reply_text("🔒 Sorry, this bot is for the authorized teacher only.")
@@ -284,7 +476,7 @@ async def show_makeup_days(query, obligation_id):
     if not item or item["status"] not in {"Pending", "Planned"} or item["planned_datetime"]:
         await query.edit_message_text("ℹ️ This obligation is already scheduled or closed.", reply_markup=main_keyboard())
         return
-    today = datetime.now(ZoneInfo(TIMEZONE)).date()
+    today = datetime.now(ZoneInfo(current_timezone())).date()
     buttons = []
     for offset in range(1, 5):
         day = today + timedelta(days=offset)
@@ -318,8 +510,8 @@ async def show_makeup_slots(query, obligation_id, class_date, duration_minutes):
         return
     day = date.fromisoformat(class_date).strftime("%A")
     slots = get_available_makeup_slots(
-        SCHEDULE, item["sections"].split(","), day, class_date, duration_minutes,
-        now=datetime.now(ZoneInfo(TIMEZONE)),
+        current_schedule(), item["sections"].split(","), day, class_date, duration_minutes,
+        now=datetime.now(ZoneInfo(current_timezone())),
     )
     if not slots:
         duration_hours = duration_minutes / 60
@@ -344,7 +536,9 @@ async def show_makeup_slots(query, obligation_id, class_date, duration_minutes):
     )
 
 async def show_credit_analysis(query, section):
-    analysis = get_credit_analysis(section)
+    analysis = get_credit_analysis(
+        section, current_profile()["initial_balances"].get(section, 64)
+    )
     bar_width = 20
     filled = round(analysis["percent_used"] / 100 * bar_width)
     progress = "🟩" * filled + "⬜" * (bar_width - filled)
@@ -363,10 +557,11 @@ async def show_credit_analysis(query, section):
         [InlineKeyboardButton("🏠 Main Menu", callback_data="makeup:home")],
     ]))
 
+@teacher_only
 async def plan_makeup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if await handle_chapter_text(update, context, TEACHER_TELEGRAM_ID, TIMEZONE):
+    if await handle_chapter_text(update, context, current_teacher_id(), current_timezone()):
         return
-    if await handle_lesson_text(update, context, TEACHER_TELEGRAM_ID, TIMEZONE):
+    if await handle_lesson_text(update, context, current_teacher_id(), current_timezone()):
         return
     obligation_id = context.user_data.get("pending_makeup_plan")
     if not obligation_id or not update.effective_message:
@@ -378,16 +573,17 @@ async def plan_makeup_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         local_plan = datetime.strptime(update.effective_message.text.strip(), "%Y-%m-%d %H:%M")
-        local_plan = local_plan.replace(tzinfo=ZoneInfo(TIMEZONE)).isoformat(timespec="minutes")
+        local_plan = local_plan.replace(tzinfo=ZoneInfo(current_timezone())).isoformat(timespec="minutes")
         item = set_makeup_status(obligation_id, "Planned", local_plan)
     except ValueError:
         await update.effective_message.reply_text("🕒 Use YYYY-MM-DD HH:MM in local time, for example 2026-11-02 09:30.")
         return
     context.user_data.pop("pending_makeup_plan", None)
     await update.effective_message.reply_text(
-        f"✅ Makeup recorded as Planned for {item['planned_datetime']} ({TIMEZONE})."
+        f"✅ Makeup recorded as Planned for {item['planned_datetime']} ({current_timezone()})."
     )
 
+@teacher_only
 async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show the caller's sender ID only in a private chat for setup diagnostics."""
     if not update.effective_message:
@@ -403,6 +599,7 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.effective_message.reply_text(f"🆔 Your Telegram user ID is: {user.id}")
 
+@teacher_only
 async def group_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Report the current group ID so it can be configured as notification target."""
     message = update.effective_message
@@ -418,10 +615,13 @@ async def group_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def begin_confirmation(query, context):
     days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
-    available_days = sorted({s["day"] for s in get_regular_sessions(SCHEDULE)}, key=lambda d: days.index(d) if d in days else 99)
+    available_days = sorted({s["day"] for s in current_regular_sessions()}, key=lambda d: days.index(d) if d in days else 99)
     keyboard = [[InlineKeyboardButton(f"📅 {day}", callback_data=f"confirm:day:{day}")] for day in available_days]
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="confirm:cancel")])
-    await query.edit_message_text("✅ Choose the day of the regular System Analysis and Design class:", reply_markup=InlineKeyboardMarkup(keyboard))
+    await query.edit_message_text(
+        f"✅ Choose the day of your regular {current_profile()['course_name']} class:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
 
 def confirmation_mode_keyboard(session):
     return InlineKeyboardMarkup([
@@ -437,7 +637,7 @@ async def defer_confirmation_if_started(query, context, now_local=None):
         return False
     session = pending["session"]
     class_date = pending["class_date"]
-    timezone = ZoneInfo(TIMEZONE)
+    timezone = ZoneInfo(current_timezone())
     now_local = now_local or datetime.now(timezone)
     occurrence_date = date.fromisoformat(class_date)
     start_at = datetime.combine(
@@ -473,7 +673,7 @@ async def defer_confirmation_if_started(query, context, now_local=None):
         )
         if created:
             failures = await notify_cancelled_groups(
-                context.bot, obligation, SECTION_GROUP_IDS, TIMEZONE
+                context.bot, obligation, current_groups(), current_timezone()
             )
             notice = f"⏰ The class on {class_date} ended before confirmation. Makeup obligation #{obligation['id']} was saved."
             notice += (
@@ -517,6 +717,7 @@ async def defer_confirmation_if_started(query, context, now_local=None):
     )
     return True
 
+@teacher_only
 async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -524,10 +725,10 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("🔒 Sorry, this bot is for the authorized teacher only.")
         return
 
-    if await handle_chapter_callback(query, context, TEACHER_TELEGRAM_ID, TIMEZONE):
+    if await handle_chapter_callback(query, context, current_teacher_id(), current_timezone()):
         return
 
-    if await handle_lesson_callback(query, context, TEACHER_TELEGRAM_ID, TIMEZONE):
+    if await handle_lesson_callback(query, context, current_teacher_id(), current_timezone()):
         return
 
     data = query.data or ""
@@ -553,7 +754,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("makeup:cancel:pick:"):
         session_id, class_date = data[len("makeup:cancel:pick:"):].rsplit(":", 1)
-        item = next((s for s in get_regular_sessions(SCHEDULE) if s["id"] == session_id), None)
+        item = next((s for s in current_regular_sessions() if s["id"] == session_id), None)
         if not item or item["day"] != date.fromisoformat(class_date).strftime("%A"):
             await query.edit_message_text("⚠️ That timetable occurrence was not found.", reply_markup=main_keyboard())
             return
@@ -570,12 +771,12 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("makeup:cancel:confirm:"):
         session_id, class_date = data[len("makeup:cancel:confirm:"):].rsplit(":", 1)
-        item = next((s for s in get_regular_sessions(SCHEDULE) if s["id"] == session_id), None)
+        item = next((s for s in current_regular_sessions() if s["id"] == session_id), None)
         if not item or item["day"] != date.fromisoformat(class_date).strftime("%A"):
             await query.edit_message_text("That timetable occurrence was not found.", reply_markup=main_keyboard())
             return
         original_date = date.fromisoformat(class_date)
-        now = datetime.now(ZoneInfo(TIMEZONE))
+        now = datetime.now(ZoneInfo(current_timezone()))
         obligation, created = cancel_scheduled_occurrence(
             session_id=session_id,
             original_date=class_date,
@@ -594,7 +795,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=main_keyboard()
             )
             return
-        failures = await notify_cancelled_groups(context.bot, obligation, SECTION_GROUP_IDS, TIMEZONE)
+        failures = await notify_cancelled_groups(context.bot, obligation, current_groups(), current_timezone())
         sections = ", ".join(obligation["sections"].split(","))
         text = (
             f"✅ Cancelled and tracked as makeup obligation #{obligation['id']}.\n"
@@ -634,17 +835,17 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("⚠️ That makeup obligation was not found.", reply_markup=main_keyboard())
             return
         duration_minutes = int(duration_text)
-        planned_local = datetime.fromisoformat(f"{class_date}T{start_time}").replace(tzinfo=ZoneInfo(TIMEZONE))
+        planned_local = datetime.fromisoformat(f"{class_date}T{start_time}").replace(tzinfo=ZoneInfo(current_timezone()))
         try:
             # Recheck availability on the callback to guard stale menus and duplicate clicks.
             available = get_available_makeup_slots(
-                SCHEDULE, item["sections"].split(","), planned_local.strftime("%A"), class_date,
-                duration_minutes, now=datetime.now(ZoneInfo(TIMEZONE)),
+                current_schedule(), item["sections"].split(","), planned_local.strftime("%A"), class_date,
+                duration_minutes, now=datetime.now(ZoneInfo(current_timezone())),
             )
             if not any(slot["start"] == start_time for slot in available):
                 raise ValueError("That time is no longer available. Choose another open slot.")
             saved = schedule_makeup_class(
-                obligation_id, planned_local.isoformat(timespec="minutes"), duration_minutes, SCHEDULE
+                obligation_id, planned_local.isoformat(timespec="minutes"), duration_minutes, current_schedule()
             )
         except ValueError as exc:
             await query.edit_message_text(f"⚠️ {exc}", reply_markup=InlineKeyboardMarkup([
@@ -653,8 +854,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
             return
         notice, failures = await broadcast_scheduled_makeup(
-            context.bot, TEACHER_TELEGRAM_ID, SECTION_GROUP_IDS,
-            STUDENT_GROUP_CHAT_ID, saved, TIMEZONE,
+            context.bot, current_teacher_id(), current_groups(),
+            current_student_group(), saved, current_timezone(),
         )
         await query.edit_message_text(notice, reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🗓️ Pending Obligations", callback_data="makeup:list")],
@@ -697,7 +898,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("confirm:day:"):
         day = data.split(":", 2)[2]
-        sessions = [s for s in get_regular_sessions(SCHEDULE) if s["day"] == day]
+        sessions = [s for s in current_regular_sessions() if s["day"] == day]
         buttons = [
             [InlineKeyboardButton(
                 f"📚 Section {s['section']} · {s['start']}–{s['end']}",
@@ -711,11 +912,11 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("confirm:session:"):
         session_id = data.split(":", 2)[2]
-        session = next((s for s in get_regular_sessions(SCHEDULE) if s["id"] == session_id), None)
+        session = next((s for s in current_regular_sessions() if s["id"] == session_id), None)
         if not session:
             await query.edit_message_text("⚠️ That timetable entry could not be found. Reload and try again.")
             return
-        now_local = datetime.now(ZoneInfo(TIMEZONE))
+        now_local = datetime.now(ZoneInfo(current_timezone()))
         today = now_local.date()
         class_date = next_occurrence_date(session["day"], today).isoformat()
         occurrence_note = ""
@@ -765,7 +966,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                         if created:
                             failures = await notify_cancelled_groups(
-                                context.bot, current_obligation, SECTION_GROUP_IDS, TIMEZONE
+                                context.bot, current_obligation, current_groups(), current_timezone()
                             )
                             occurrence_note = (
                                 f"⏰ The {class_date} class had already ended. I saved it as makeup "
@@ -845,7 +1046,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if mode == "combined":
             other_section = "B" if session["section"] == "A" else "A"
             conflicts = find_conflicts(
-                SCHEDULE, section=other_section, day=session["day"],
+                current_schedule(), section=other_section, day=session["day"],
                 start=session["start"], end=session["end"],
                 exclude_session_id=session["id"]
             )
@@ -862,7 +1063,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data.pop("pending_confirm", None)
                 return
 
-        target_groups = {section: SECTION_GROUP_IDS.get(section) for section in sections}
+        target_groups = {section: current_groups().get(section) for section in sections}
         missing_sections = [section for section, chat_id in target_groups.items() if chat_id is None]
         if missing_sections:
             await query.edit_message_text(
@@ -899,8 +1100,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data.pop("pending_confirm", None)
             return
 
-        now = datetime.now(ZoneInfo(TIMEZONE)).isoformat(timespec="seconds")
-        if await defer_confirmation_if_started(query, context, datetime.now(ZoneInfo(TIMEZONE))):
+        now = datetime.now(ZoneInfo(current_timezone())).isoformat(timespec="seconds")
+        if await defer_confirmation_if_started(query, context, datetime.now(ZoneInfo(current_timezone()))):
             return
         try:
             confirm_session(
@@ -950,6 +1151,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=post_confirmation_markup(confirmation["id"]) if confirmation else main_keyboard(),
         )
 
+@teacher_only
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_teacher(update):
         await update.message.reply_text("🔒 Sorry, this bot is for the authorized teacher only.")
@@ -959,26 +1161,42 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("chapter_add", None)
     await update.message.reply_text("✅ Current action cancelled.", reply_markup=main_keyboard())
 
+async def _run_profile_reminders(application, profile):
+    token = _ACTIVE_TEACHER.set(profile)
+    try:
+        with database.use_database(profile["database_path"]):
+            await reminder_scheduler(
+                application, profile["telegram_id"], profile["timezone"],
+                section_group_ids=profile["section_group_ids"],
+            )
+    finally:
+        _ACTIVE_TEACHER.reset(token)
+
+
 async def start_makeup_reminder_task(application: Application):
-    application.bot_data["section_group_ids"] = SECTION_GROUP_IDS
-    application.bot_data["makeup_reminder_task"] = asyncio.create_task(
-        reminder_scheduler(application, TEACHER_TELEGRAM_ID, TIMEZONE),
-        name="classflow-makeup-reminders",
-    )
+    application.bot_data["makeup_reminder_tasks"] = [
+        asyncio.create_task(
+            _run_profile_reminders(application, profile),
+            name=f"classflow-makeup-reminders-{teacher_id}",
+        )
+        for teacher_id, profile in TEACHER_PROFILES.items()
+    ]
 
 async def stop_makeup_reminder_task(application: Application):
-    task = application.bot_data.pop("makeup_reminder_task", None)
-    if task:
+    tasks = application.bot_data.pop("makeup_reminder_tasks", [])
+    for task in tasks:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
+@teacher_only
 async def syllabus_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await handle_chapter_document(
-        update, context, TEACHER_TELEGRAM_ID, TIMEZONE, SYLLABUS_MAX_UPLOAD_BYTES
+        update, context, current_teacher_id(), current_timezone(), SYLLABUS_MAX_UPLOAD_BYTES
     ):
         return
     await handle_syllabus_document(
-        update, context, TEACHER_TELEGRAM_ID, TIMEZONE, SYLLABUS_MAX_UPLOAD_BYTES
+        update, context, current_teacher_id(), current_timezone(), SYLLABUS_MAX_UPLOAD_BYTES
     )
 
 def main():
@@ -998,7 +1216,9 @@ def main():
     try:
         _acquire_process_lock()
         atexit.register(_release_process_lock)
-        init_db()
+        for profile in TEACHER_PROFILES.values():
+            with database.use_database(profile["database_path"]):
+                init_db(profile["initial_balances"])
         app = (
             Application.builder()
             .token(BOT_TOKEN)

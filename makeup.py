@@ -57,12 +57,12 @@ async def deliver_due_makeup_reminders(application, teacher_id, timezone, now=No
     return delivered
 
 
-async def reminder_scheduler(application, teacher_id, timezone, interval_seconds=60):
+async def reminder_scheduler(application, teacher_id, timezone, interval_seconds=60, section_group_ids=None):
     """Check persistent due reminders on startup and periodically while polling."""
     while True:
         try:
             await notify_pending_cancelled_groups(
-                application.bot, application.bot_data.get("section_group_ids", {}), timezone
+                application.bot, section_group_ids or {}, timezone
             )
             await deliver_due_makeup_reminders(application, teacher_id, timezone)
         except asyncio.CancelledError:

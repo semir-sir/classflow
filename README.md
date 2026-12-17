@@ -3,7 +3,7 @@
 This is an isolated first module, not a replacement for your existing project. It includes:
 - teacher-only bot access (set `TEACHER_TELEGRAM_ID`);
 - posts a notification to each selected section's configured Telegram group after a successful confirmation;
-- choose a regular System Analysis and Design session from the timetable;
+- choose a regular class for the configured teacher's course from their timetable;
 - confirm the selected section alone, or combine A + B;
 - combined confirmation checks **every timetable row** for the other section during the same time interval;
 - duplicate-confirmation protection for the same session on the same real local calendar date;
@@ -13,7 +13,7 @@ This is an isolated first module, not a replacement for your existing project. I
 - prevents confirmation if a section has insufficient credit hours.
 
 ## Makeup Class Tracking
-The teacher can select **Cancel Regular Class** from `/start` to cancel an upcoming System Analysis and Design occurrence from the verified timetable, whether or not it was confirmed first. The menu excludes elapsed classes and occurrences already cancelled. It creates one persistent makeup obligation for the timetable date and immediately sends a cancellation notice to the affected section's configured group. Cancelling does not alter credit-hour balances. Repeating a cancellation action returns the existing obligation instead of creating a second record or sending another notice. Legacy confirmations with mismatched dates are preserved and are not treated as timetable occurrences.
+The teacher can select **Cancel Regular Class** from `/start` to cancel an upcoming occurrence of their configured course from their timetable, whether or not it was confirmed first. The menu excludes elapsed classes and occurrences already cancelled. It creates one persistent makeup obligation for the timetable date and immediately sends a cancellation notice to the affected section's configured group. Cancelling does not alter credit-hour balances. Repeating a cancellation action returns the existing obligation instead of creating a second record or sending another notice. Legacy confirmations with mismatched dates are preserved and are not treated as timetable occurrences.
 
 Use **Makeup Obligations** or `/makeups` to review all Pending and Planned obligations. Choose **Plan a makeup**, select one of the next four calendar days, then choose a 1.0–3.0 hour duration in half-hour steps. Class suggestions avoid every timetable entry for the affected section(s), existing planned makeup classes, and the 06:30–07:30 local lunch window. On selection, the plan is saved and the selected duration is deducted once from each affected section's credit balance. `STUDENT_GROUP_CHAT_ID` receives the broadcast when configured; otherwise the bot sends it to the configured affected section groups. Completed and No Makeup Required remain available for updating obligations.
 
@@ -42,15 +42,17 @@ Files attached before the course workflow remain in their existing SQLite record
 The SQLite update is additive: it adds per-course-chapter material metadata, a course-to-syllabus default link, cumulative per-section chapter progress, and read-only teaching history. Existing course outlines, topic assignments, class confirmations, balances, and stored Chapter Management attachments are preserved. Removing a course chapter's material clears only its Telegram file reference; it does not delete topics or progress.
 
 ## Multiple teacher workspaces
-`TEACHER_TELEGRAM_ID` remains the existing teacher and keeps the existing `data/classflow.sqlite3` database. Add other authorized numeric Telegram user IDs to `AUTHORIZED_TEACHER_IDS` as a comma-separated list. Each additional teacher needs one entry in the private `data/teacher_profiles.json` file, using the format in `data/teacher_profiles.example.json`. The entry supplies that teacher's timetable file, section group chat IDs, initial section credit pools, timezone, and optional makeup broadcast group. ClassFlow creates a separate `data/teachers/<telegram-id>.sqlite3` database for each one, so schedules, confirmations, balances, makeup records, catalogue content, and teaching history are isolated.
+Each teacher is recognized by `effective_user.id`. The matching profile supplies the teacher's name, course, timetable, timezone, section groups, credit-hour starting pool, and optional makeup broadcast group. `/start` opens a personalized dashboard with that teacher's name, course, remaining credits, and confirmed-session counts. Unknown Telegram IDs receive an access-denied message.
 
-Keep `data/teacher_profiles.json` and `data/teachers/` on the host and out of GitHub. The sample profile file is safe to commit; replace every placeholder in a private copy. An authorized ID without a profile cannot open the bot's teaching workspace. New teacher databases start with the configured initial balances; existing balances are never reset by restarts.
+The existing teacher may continue using `TEACHER_TELEGRAM_ID`, `TELEGRAM_GROUP_ID_A/B`, and `data/classflow.sqlite3`. Add teachers as ID-keyed entries in `data/teacher_profiles.json`, using the six ready-to-fill examples there as a guide. This registry is tracked with the project so the server receives profile updates through Git. Each profile can point to its own verified timetable; the default template points to the current timetable. The `course_name` should match the course title in that timetable; it is used for the dashboard and the regular-class confirmation/cancellation menu. `credit_hours` sets each section's initial pool. Existing balances are never reset on restart.
+
+Every additional teacher gets a separate `data/teachers/<telegram-id>.sqlite3` database. Confirmations, balances, cancellations, makeup plans, course catalogues, materials, and teaching history stay inside that teacher's database. Authorized Telegram IDs are the IDs in the profile registry plus the legacy `.env` teacher. `AUTHORIZED_TEACHER_IDS` is an optional extra allowlist; if set, each listed ID must also have a profile. The registry contains teacher names, Telegram user IDs, course names, credit hours, and notification group IDs. It never contains the bot token. Keep SQLite databases out of GitHub; the `.gitignore` already excludes them.
 
 ## Database migration
 At startup, `init_db()` creates the makeup tables if absent. For databases with the earlier confirmed-only schema, it rebuilds the two makeup tables to make `confirmation_id` optional and adds a unique `(session_id, original_date)` key. Existing obligations and group notification state are copied; confirmations and balances are preserved. The occurrence key prevents duplicate cancellation records even when no confirmation exists.
 
 ## Timetable and local time
-`data/timetable.json` contains all 24 entries for Sections A and B from the updated 2nd Year Semester I schedule dated October 25, 2026. It supersedes the earlier schedule PDF. Displayed times are converted to Ethiopian local clock time by subtracting six hours (08:30 becomes 02:30, 13:30 becomes 07:30). The bot uses `Africa/Addis_Ababa` for dates and local-time handling. The updated image contains only this year and both sections.
+The existing teacher's `data/timetable.json` contains all 24 entries for Sections A and B from the updated 2nd Year Semester I schedule dated October 25, 2026. Each additional teacher points to their own verified timetable in their profile. Displayed times in the existing schedule are converted to Ethiopian local clock time by subtracting six hours (08:30 becomes 02:30, 13:30 becomes 07:30). Each workspace uses its configured timezone for dates and local-time handling.
 
 The starting balance is 64 hours per section, inserted only on first database initialization. Existing saved balances are not overwritten on restart; adjustments to a running database must be applied separately.
 
@@ -59,8 +61,8 @@ The starting balance is 64 hours per section, inserted only on first database in
 2. From the project folder, create a virtual environment (recommended): `py -m venv .venv`.
 3. Install dependencies: `.venv\\Scripts\\python.exe -m pip install -r requirements.txt`.
 4. Copy `.env.example` to `.env`: `Copy-Item .env.example .env`.
-5. Set `BOT_TOKEN` and the existing teacher's numeric Telegram ID. Keep `.env` private.
-6. For the existing teacher, set `TELEGRAM_GROUP_ID_A` and `TELEGRAM_GROUP_ID_B`. For additional teachers, add their IDs to `AUTHORIZED_TEACHER_IDS`, copy `data/teacher_profiles.example.json` to `data/teacher_profiles.json`, and fill in a separate profile and timetable file for each. Add the bot to every configured group and allow it to post.
+5. Set `BOT_TOKEN` and the current teacher's numeric Telegram ID. Set `TEACHER_NAME` and `TEACHER_COURSE_NAME`; keep `.env` private.
+6. For the current teacher, set `TELEGRAM_GROUP_ID_A` and `TELEGRAM_GROUP_ID_B`. Fill each teacher's entry in `data/teacher_profiles.json` with their actual details. Leave the group IDs blank to use the shared group IDs from `.env`, or set separate groups in that teacher's entry. Point `schedule` at a teacher-specific timetable when needed. The profile's Telegram ID authorizes the teacher. If you use `AUTHORIZED_TEACHER_IDS`, list every intended teacher there too. Add the bot to each configured group and allow it to post.
 7. From the project folder, run `.venv\\Scripts\\python.exe bot.py` (Pterodactyl/Linux: `python bot.py`). `app.py` is also supported. Keep teacher profile files, timetable files, and SQLite databases in persistent server storage.
 8. Run the test suite with `.venv\\Scripts\\python.exe -m unittest discover -s tests -v`.
 
@@ -68,7 +70,7 @@ In Telegram, send `/start` to the bot.
 In each destination group, send `/groupid` to display that group's actual chat ID. Before confirming, the bot checks it can access all selected sections' groups; if any is inaccessible, no confirmation or credit deduction is made. A combined confirmation is sent once to each distinct selected section group.
 
 ## Timetable conflict checks
-- Section A's Monday System Analysis and Design overlaps Section B's Introduction to Information Systems and Society.
+- In the existing teacher's timetable, Section A's Monday System Analysis and Design overlaps Section B's Introduction to Information Systems and Society.
 - Section A's Friday System Analysis and Design overlaps Section B's Introduction to Information Systems and Society.
 - Section B's Tuesday System Analysis and Design overlaps Section A's Basic Computer Programming II.
 - Section B's Thursday System Analysis and Design overlaps Section A's Introduction to Management.

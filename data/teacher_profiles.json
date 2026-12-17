@@ -1,0 +1,56 @@
+{
+  "6592277156": {
+    "name": "Tigist K.",
+    "course_name": "Introduction to Information Systems and Society (InSy2021)",
+    "schedule": "data/timetable.json",
+    "section_group_ids": {"A": "", "B": ""},
+    "credit_hours": {"A": 3.0, "B": 3.0},
+    "timezone": "Africa/Addis_Ababa",
+    "student_group_chat_id": ""
+  },
+  "REPLACE_WITH_TEACHER_2_TELEGRAM_ID": {
+    "name": "REPLACE_WITH_TEACHER_2_NAME",
+    "course_name": "REPLACE_WITH_TEACHER_2_COURSE_NAME",
+    "schedule": "data/timetable.json",
+    "section_group_ids": {"A": "", "B": ""},
+    "credit_hours": {"A": "REPLACE_WITH_TEACHER_2_SECTION_A_HOURS", "B": "REPLACE_WITH_TEACHER_2_SECTION_B_HOURS"},
+    "timezone": "Africa/Addis_Ababa",
+    "student_group_chat_id": ""
+  },
+  "REPLACE_WITH_TEACHER_3_TELEGRAM_ID": {
+    "name": "REPLACE_WITH_TEACHER_3_NAME",
+    "course_name": "REPLACE_WITH_TEACHER_3_COURSE_NAME",
+    "schedule": "data/timetable.json",
+    "section_group_ids": {"A": "", "B": ""},
+    "credit_hours": {"A": "REPLACE_WITH_TEACHER_3_SECTION_A_HOURS", "B": "REPLACE_WITH_TEACHER_3_SECTION_B_HOURS"},
+    "timezone": "Africa/Addis_Ababa",
+    "student_group_chat_id": ""
+  },
+  "REPLACE_WITH_TEACHER_4_TELEGRAM_ID": {
+    "name": "REPLACE_WITH_TEACHER_4_NAME",
+    "course_name": "REPLACE_WITH_TEACHER_4_COURSE_NAME",
+    "schedule": "data/timetable.json",
+    "section_group_ids": {"A": "", "B": ""},
+    "credit_hours": {"A": "REPLACE_WITH_TEACHER_4_SECTION_A_HOURS", "B": "REPLACE_WITH_TEACHER_4_SECTION_B_HOURS"},
+    "timezone": "Africa/Addis_Ababa",
+    "student_group_chat_id": ""
+  },
+  "REPLACE_WITH_TEACHER_5_TELEGRAM_ID": {
+    "name": "REPLACE_WITH_TEACHER_5_NAME",
+    "course_name": "REPLACE_WITH_TEACHER_5_COURSE_NAME",
+    "schedule": "data/timetable.json",
+    "section_group_ids": {"A": "", "B": ""},
+    "credit_hours": {"A": "REPLACE_WITH_TEACHER_5_SECTION_A_HOURS", "B": "REPLACE_WITH_TEACHER_5_SECTION_B_HOURS"},
+    "timezone": "Africa/Addis_Ababa",
+    "student_group_chat_id": ""
+  },
+  "REPLACE_WITH_TEACHER_6_TELEGRAM_ID": {
+    "name": "REPLACE_WITH_TEACHER_6_NAME",
+    "course_name": "REPLACE_WITH_TEACHER_6_COURSE_NAME",
+    "schedule": "data/timetable.json",
+    "section_group_ids": {"A": "", "B": ""},
+    "credit_hours": {"A": "REPLACE_WITH_TEACHER_6_SECTION_A_HOURS", "B": "REPLACE_WITH_TEACHER_6_SECTION_B_HOURS"},
+    "timezone": "Africa/Addis_Ababa",
+    "student_group_chat_id": ""
+  }
+}
