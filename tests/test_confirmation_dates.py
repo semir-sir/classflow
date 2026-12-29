@@ -67,8 +67,8 @@ class ConfirmationDateTests(unittest.TestCase):
             "course_type": "system_analysis_design",
         }]
         self.patches = [
-            patch.object(app, "SCHEDULE", self.schedule),
-            patch.object(app, "SECTION_GROUP_IDS", {"A": -1001, "B": -1002}),
+            patch.object(app, "current_regular_sessions", return_value=self.schedule),
+            patch.object(app, "current_groups", return_value={"A": -1001, "B": -1002}),
         ]
         for item in self.patches:
             item.start()

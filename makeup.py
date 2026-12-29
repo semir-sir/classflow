@@ -75,14 +75,13 @@ async def reminder_scheduler(application, teacher_id, timezone, interval_seconds
 
 async def _send_group_notice(bot, notice, section_group_ids, timezone):
     stamp = datetime.now(ZoneInfo(timezone)).isoformat(timespec="seconds")
-    if not claim_group_notification(notice["notification_id"], stamp):
-        return None
     chat_id = section_group_ids.get(notice["section"])
     if chat_id is None:
-        finish_group_notification(
-            notice["notification_id"], error=f"No Telegram group configured for Section {notice['section']}."
-        )
+        # Leave this notification unclaimed. A teacher can link the group later
+        # and the scheduler will deliver it once the target exists.
         return notice["section"]
+    if not claim_group_notification(notice["notification_id"], stamp):
+        return None
     text = (
         f"❌ Class cancelled: {notice['course']}\n"
         f"👥 Section: {notice['section']}\n"
@@ -121,8 +120,8 @@ async def notify_pending_cancelled_groups(bot, section_group_ids, timezone):
         await _send_group_notice(bot, notice, section_group_ids, timezone)
 
 
-async def broadcast_scheduled_makeup(bot, teacher_id, section_group_ids, student_group_id, obligation, timezone):
-    """Send a scheduled makeup confirmation privately and to the student audience."""
+async def broadcast_scheduled_makeup(bot, teacher_id, section_group_ids, obligation, timezone):
+    """Send a scheduled makeup confirmation to the teacher's linked section groups."""
     planned = datetime.fromisoformat(obligation["planned_datetime"]).astimezone(ZoneInfo(timezone))
     duration = obligation["planned_duration_minutes"]
     end_minutes = planned.hour * 60 + planned.minute + duration
@@ -133,9 +132,8 @@ async def broadcast_scheduled_makeup(bot, teacher_id, section_group_ids, student
         f"⏱️ Duration: {duration / 60:g} hour(s)\n"
         "💳 Credit hour deducted successfully."
     )
-    recipients = ([student_group_id] if student_group_id is not None else
-                  [section_group_ids[section] for section in obligation["sections"].split(",")
-                   if section_group_ids.get(section) is not None])
+    recipients = [section_group_ids[section] for section in obligation["sections"].split(",")
+                  if section_group_ids.get(section) is not None]
     failures = []
     for chat_id in dict.fromkeys([teacher_id, *recipients]):
         try:

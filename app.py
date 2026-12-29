@@ -4,8 +4,10 @@ import logging
 import sys
 import atexit
 import json
+import hmac
 import math
 import re
+import time
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -77,6 +79,7 @@ ADMIN_TELEGRAM_ID = _numeric_chat_id(
     os.getenv("ADMIN_TELEGRAM_ID") or "7408590806",
     "ADMIN_TELEGRAM_ID", optional=False,
 )
+TEACHER_INVITE_CODE = os.getenv("TEACHER_INVITE_CODE", "").strip()
 
 
 def _load_teacher_profiles():
@@ -118,11 +121,6 @@ def _load_teacher_profiles():
             "schedule": legacy.get("schedule") or "data/timetable.json",
             "database_path": legacy.get("database_path") or "data/classflow.sqlite3",
             "timezone": legacy.get("timezone") or os.getenv("TIMEZONE", "Africa/Addis_Ababa"),
-            "section_group_ids": legacy.get("section_group_ids") or {
-                "A": os.getenv("TELEGRAM_GROUP_ID_A") or os.getenv("TELEGRAM_GROUP_ID"),
-                "B": os.getenv("TELEGRAM_GROUP_ID_B"),
-            },
-            "student_group_chat_id": legacy.get("student_group_chat_id", os.getenv("STUDENT_GROUP_CHAT_ID", "")),
             "initial_balances": legacy.get("initial_balances") or {
                 "A": float(os.getenv("INITIAL_CREDITS_A", "64")),
                 "B": float(os.getenv("INITIAL_CREDITS_B", "64")),
@@ -164,20 +162,6 @@ def _load_teacher_profiles():
                 f"Teachers {database_owners[profile['database_path']]} and {teacher_id} cannot share a database file."
             )
         database_owners[profile["database_path"]] = teacher_id
-        configured_groups = profile.get("section_group_ids") or {}
-        profile["section_group_ids"] = {
-            section: _numeric_chat_id(
-                configured_groups.get(section)
-                or os.getenv(f"TELEGRAM_GROUP_ID_{section}")
-                or (os.getenv("TELEGRAM_GROUP_ID") if section == "A" else None),
-                f"Teacher {teacher_id} Section {section} group ID",
-            )
-            for section in ("A", "B")
-        }
-        profile["student_group_chat_id"] = _numeric_chat_id(
-            profile.get("student_group_chat_id") or os.getenv("STUDENT_GROUP_CHAT_ID"),
-            f"Teacher {teacher_id} student group ID",
-        )
         credit_hours = profile.get("credit_hours")
         if isinstance(credit_hours, (int, float)):
             initial_balances = {"A": credit_hours, "B": credit_hours}
@@ -229,17 +213,6 @@ def _profile_from_account(account):
         "regular_sessions": regular_sessions,
         "database_path": (BASE_DIR / "data" / "teachers" / f"{teacher_id}.sqlite3").resolve(),
         "timezone": timezone,
-        "section_group_ids": {
-            section: _numeric_chat_id(
-                os.getenv(f"TELEGRAM_GROUP_ID_{section}")
-                or (os.getenv("TELEGRAM_GROUP_ID") if section == "A" else None),
-                f"Teacher {teacher_id} Section {section} group ID",
-            )
-            for section in ("A", "B")
-        },
-        "student_group_chat_id": _numeric_chat_id(
-            os.getenv("STUDENT_GROUP_CHAT_ID"), f"Teacher {teacher_id} student group ID"
-        ),
         "initial_balances": {
             section: float(account["credit_hours"][section]) for section in ("A", "B")
         },
@@ -270,11 +243,12 @@ def current_timezone():
 
 
 def current_groups():
-    return current_profile()["section_group_ids"]
+    """Return only this teacher's explicitly linked section groups."""
+    return database.get_teacher_section_groups(current_teacher_id())
 
 
-def current_student_group():
-    return current_profile()["student_group_chat_id"]
+def current_group_links():
+    return database.get_section_group_links(current_teacher_id())
 
 
 async def _dispatch_for_teacher(handler, update, context):
@@ -384,13 +358,22 @@ def is_teacher(update: Update) -> bool:
     return bool(user and profile and user.id == profile["telegram_id"])
 
 def main_keyboard():
-    return InlineKeyboardMarkup([
+    links = current_group_links()
+    rows = [
         [InlineKeyboardButton("✅ Confirm Regular Class", callback_data="confirm:start")],
         [InlineKeyboardButton("❌ Cancel Regular Class", callback_data="makeup:cancel:list")],
         [InlineKeyboardButton("🗓️ Makeup Obligations", callback_data="makeup:list")],
         [InlineKeyboardButton("📊 Credit Check", callback_data="credit:start")],
         [InlineKeyboardButton("📚 Courses & Lessons", callback_data="lesson:library:0")],
-    ])
+    ]
+    for section in ("A", "B"):
+        linked = links.get(section)
+        label = f"🔁 Relink Section {section} · {linked['title'][:18]}" if linked else f"🔗 Link Section {section} Group"
+        row = [InlineKeyboardButton(label, callback_data=f"group:link:{section}")]
+        if linked:
+            row.append(InlineKeyboardButton("🔓 Unlink", callback_data=f"group:unlink:{section}"))
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
 
 async def edit_message_if_changed(query, text, reply_markup=None):
     try:
@@ -432,6 +415,9 @@ async def start_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat = update.effective_chat
     if not message or not user:
         return
+    if chat and chat.type in {"group", "supergroup"} and context.args:
+        await handle_group_start(message, context, context.args[0])
+        return
     account = teacher_registry.get_teacher(user.id)
     if account and account["status"] == "approved":
         await start(update, context)
@@ -450,6 +436,66 @@ async def start_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def handle_group_start(message, context, code):
+    chat = message.chat
+    if chat.type not in {"group", "supergroup"}:
+        await message.reply_text("Open the invite link in the section's Telegram group to link it.")
+        return
+    now = datetime.now(ZoneInfo("UTC")).isoformat(timespec="seconds")
+    claimed = teacher_registry.consume_group_link_code(code, chat.id, now)
+    if not claimed:
+        await message.reply_text("⚠️ This section link is invalid, expired, or already used. Ask the teacher for a new link.")
+        return
+
+    account = teacher_registry.get_teacher(claimed["teacher_id"])
+    if not account or account["status"] != "approved":
+        await message.reply_text("⚠️ This teacher link is no longer active. Ask the teacher for a new link.")
+        return
+    profile = _profile_from_account(account)
+    group_title = (getattr(chat, "title", None) or getattr(chat, "full_name", None) or "Telegram group").strip()
+    group_title = group_title[:160]
+    with database.use_database(profile["database_path"]):
+        init_db(profile["initial_balances"])
+        database.link_teacher_section_group(
+            claimed["teacher_id"], claimed["section"], chat.id, group_title, now
+        )
+
+    can_send = False
+    try:
+        member = await context.bot.get_chat_member(chat.id, context.bot.id)
+        can_send = member.status in {"creator", "administrator", "member"} or (
+            member.status == "restricted" and getattr(member, "can_send_messages", False)
+        )
+    except TelegramError:
+        can_send = False
+    section_name = f"Section {claimed['section']}"
+    if can_send:
+        await message.reply_text(f"✅ ClassFlow is linked to {section_name} for {account['name']}.")
+        try:
+            await context.bot.send_message(
+                chat_id=claimed["teacher_id"],
+                text=f"✅ {section_name} is now linked to {group_title}.",
+            )
+        except TelegramError:
+            logging.getLogger(__name__).info("Teacher could not receive the group link confirmation.")
+    else:
+        instruction = (
+            f"⚠️ ClassFlow was linked to {section_name}, but it cannot send messages here. "
+            "Please grant the bot permission to send messages. The link is saved; retry the class action after permission is granted."
+        )
+        try:
+            await message.reply_text(instruction)
+        except TelegramError:
+            pass
+        try:
+            await context.bot.send_message(
+                chat_id=claimed["teacher_id"],
+                text=f"{instruction}\nGroup: {group_title}",
+            )
+        except TelegramError:
+            logging.getLogger(__name__).info("Teacher could not receive the group permission warning.")
+
+
 async def begin_teacher_registration(message, user, context):
     if not message or not user:
         return
@@ -457,6 +503,29 @@ async def begin_teacher_registration(message, user, context):
     if not chat or chat.type != "private":
         await message.reply_text("💬 Please continue registration in a private chat with ClassFlow.")
         return
+    now = time.monotonic()
+    attempts = context.application.bot_data.setdefault("teacher_registration_attempts", {})
+    for attempt_user, stamps in list(attempts.items()):
+        active_stamps = [stamp for stamp in stamps if now - stamp < 60]
+        if active_stamps:
+            attempts[attempt_user] = active_stamps
+        else:
+            attempts.pop(attempt_user, None)
+    recent = [stamp for stamp in attempts.get(user.id, []) if now - stamp < 60]
+    if len(recent) >= 3:
+        await message.reply_text("⏳ Too many registration attempts. Please wait a minute and try again.")
+        return
+    recent.append(now)
+    attempts[user.id] = recent
+    if not TEACHER_INVITE_CODE:
+        context.user_data.pop("teacher_registration", None)
+        await message.reply_text("Invalid invite code.")
+        return
+    context.user_data["teacher_registration"] = {"step": "invite"}
+    await message.reply_text("🔐 Enter the teacher invite code to continue:")
+
+
+async def _continue_teacher_registration(message, user, context):
     existing = teacher_registry.get_teacher(user.id)
     if existing and existing["status"] == "approved":
         await message.reply_text("✅ Your teacher dashboard is already active. Send /start to open it.")
@@ -486,6 +555,15 @@ async def handle_registration_text(update: Update, context: ContextTypes.DEFAULT
         return True
     value = (message.text or "").strip()
     step = state["step"]
+    if step == "invite":
+        if len(value) > 128 or not TEACHER_INVITE_CODE or not hmac.compare_digest(
+            value.encode("utf-8"), TEACHER_INVITE_CODE.encode("utf-8")
+        ):
+            context.user_data.pop("teacher_registration", None)
+            await message.reply_text("Invalid invite code.")
+            return True
+        await _continue_teacher_registration(message, user, context)
+        return True
     if step == "name":
         if not 2 <= len(value) <= 80:
             await message.reply_text("Please enter a name between 2 and 80 characters:")
@@ -503,6 +581,9 @@ async def handle_registration_text(update: Update, context: ContextTypes.DEFAULT
         await message.reply_text("📱 Step 3 of 4\nEnter a phone number where the admin can reach you:")
         return True
     if step == "phone":
+        if len(value) > 32:
+            await message.reply_text("Enter a phone number with no more than 32 characters:")
+            return True
         compact_phone = re.sub(r"[\s().-]", "", value)
         if not re.fullmatch(r"\+?[0-9]{7,18}", compact_phone):
             await message.reply_text("Enter a valid phone number, including country code if possible:")
@@ -515,6 +596,9 @@ async def handle_registration_text(update: Update, context: ContextTypes.DEFAULT
         )
         return True
 
+    if len(value) > 40:
+        await message.reply_text("Enter two credit-hour values such as 3,3:")
+        return True
     pieces = [part.strip() for part in re.split(r"[,/]", value)]
     if len(pieces) == 1:
         pieces *= 2
@@ -976,20 +1060,6 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.effective_message.reply_text(f"🆔 Your Telegram user ID is: {user.id}")
 
-@teacher_only
-async def group_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Report the current group ID so it can be configured as notification target."""
-    message = update.effective_message
-    chat = update.effective_chat
-    if not message or not chat:
-        return
-    context.user_data.pop("chapter_upload", None)
-    context.user_data.pop("chapter_add", None)
-    if chat.type == "private":
-        await message.reply_text("👥 Run /groupid inside the group that should receive class notifications.")
-        return
-    await message.reply_text(f"🆔 This group's Telegram chat ID is: {chat.id}")
-
 async def begin_confirmation(query, context):
     days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     available_days = sorted({s["day"] for s in current_regular_sessions()}, key=lambda d: days.index(d) if d in days else 99)
@@ -1109,6 +1179,45 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("🔒 Sorry, this bot is for the authorized teacher only.")
         return
 
+    data = query.data or ""
+    if data.startswith("group:link:"):
+        section = data.rsplit(":", 1)[1]
+        if section not in {"A", "B"}:
+            await query.edit_message_text("⚠️ Invalid section. Use the dashboard to try again.", reply_markup=main_keyboard())
+            return
+        try:
+            bot_user = context.application.bot_data.get("classflow_bot_user")
+            if bot_user is None:
+                bot_user = await context.bot.get_me()
+                context.application.bot_data["classflow_bot_user"] = bot_user
+            expires = (datetime.now(ZoneInfo("UTC")) + timedelta(hours=24)).isoformat(timespec="seconds")
+            code = teacher_registry.issue_group_link_code(current_teacher_id(), section, expires)
+        except (TelegramError, ValueError) as exc:
+            await query.edit_message_text(
+                f"⚠️ Could not create a group link ({type(exc).__name__}). Please try again.",
+                reply_markup=main_keyboard(),
+            )
+            return
+        link = f"https://t.me/{bot_user.username}?startgroup={code}"
+        await query.edit_message_text(
+            f"🔗 Forward this one-time link to the representative for Section {section}:\n\n{link}\n\n"
+            "They should open it, choose the section group, and add ClassFlow. The link expires in 24 hours.",
+            reply_markup=main_keyboard(),
+        )
+        return
+    if data.startswith("group:unlink:"):
+        section = data.rsplit(":", 1)[1]
+        if section not in {"A", "B"}:
+            await query.edit_message_text("⚠️ Invalid section.", reply_markup=main_keyboard())
+            return
+        database.unlink_teacher_section_group(current_teacher_id(), section)
+        teacher_registry.cancel_group_link_codes(current_teacher_id(), section)
+        await query.edit_message_text(
+            f"✅ Section {section} is unlinked. Use Link Section {section} Group to connect another group.",
+            reply_markup=main_keyboard(),
+        )
+        return
+
     if await handle_chapter_callback(query, context, current_teacher_id(), current_timezone()):
         return
 
@@ -1158,6 +1267,13 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         item = next((s for s in current_regular_sessions() if s["id"] == session_id), None)
         if not item or item["day"] != date.fromisoformat(class_date).strftime("%A"):
             await query.edit_message_text("That timetable occurrence was not found.", reply_markup=main_keyboard())
+            return
+        if item["section"] not in current_groups():
+            await query.edit_message_text(
+                f"🔗 Section {item['section']} has no linked Telegram group, so this class cannot be cancelled yet. "
+                "Link the section group first; no cancellation record was created.",
+                reply_markup=main_keyboard(),
+            )
             return
         original_date = date.fromisoformat(class_date)
         now = datetime.now(ZoneInfo(current_timezone()))
@@ -1218,6 +1334,14 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not item:
             await query.edit_message_text("⚠️ That makeup obligation was not found.", reply_markup=main_keyboard())
             return
+        missing_sections = [section for section in item["sections"].split(",") if section not in current_groups()]
+        if missing_sections:
+            await query.edit_message_text(
+                f"🔗 Link the Telegram group for Section {', '.join(missing_sections)} before scheduling this makeup. "
+                "No credits were deducted.",
+                reply_markup=main_keyboard(),
+            )
+            return
         duration_minutes = int(duration_text)
         planned_local = datetime.fromisoformat(f"{class_date}T{start_time}").replace(tzinfo=ZoneInfo(current_timezone()))
         try:
@@ -1238,8 +1362,7 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
             return
         notice, failures = await broadcast_scheduled_makeup(
-            context.bot, current_teacher_id(), current_groups(),
-            current_student_group(), saved, current_timezone(),
+            context.bot, current_teacher_id(), current_groups(), saved, current_timezone(),
         )
         await query.edit_message_text(notice, reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🗓️ Pending Obligations", callback_data="makeup:list")],
@@ -1451,8 +1574,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         missing_sections = [section for section, chat_id in target_groups.items() if chat_id is None]
         if missing_sections:
             await query.edit_message_text(
-                f"⚠️ Cannot confirm: notification group is not configured for Section {', '.join(missing_sections)}. "
-                "No credits were deducted.",
+                f"🔗 Cannot confirm yet: link a Telegram group for Section {', '.join(missing_sections)} from the dashboard. "
+                "No confirmation was saved and no credits were deducted.",
                 reply_markup=main_keyboard()
             )
             context.user_data.pop("pending_confirm", None)
@@ -1466,8 +1589,8 @@ async def callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     raise TelegramError("The bot cannot post in a configured group.")
         except TelegramError:
             await query.edit_message_text(
-                "⚠️ Cannot reach one of the configured notification groups or the bot cannot post there. "
-                "No confirmation or credit deduction was made. Add the bot to each section's group and verify IDs with /groupid.",
+                "⚠️ Cannot reach one of the linked notification groups or ClassFlow cannot post there. "
+                "No confirmation or credit deduction was made. Add ClassFlow to the section group with send-message permission, then relink it from the dashboard.",
                 reply_markup=main_keyboard()
             )
             context.user_data.pop("pending_confirm", None)
@@ -1555,7 +1678,9 @@ async def start_makeup_reminder_task(application: Application):
                     try:
                         with database.use_database(profile["database_path"]):
                             await notify_pending_cancelled_groups(
-                                application.bot, profile["section_group_ids"], profile["timezone"]
+                                application.bot,
+                                database.get_teacher_section_groups(profile["telegram_id"]),
+                                profile["timezone"],
                             )
                             await deliver_due_makeup_reminders(
                                 application, profile["telegram_id"], profile["timezone"]
@@ -1627,7 +1752,6 @@ def main():
         app.add_handler(CommandHandler("cancel", cancel))
         app.add_handler(CommandHandler("makeups", makeups_command))
         app.add_handler(CommandHandler("myid", my_id))
-        app.add_handler(CommandHandler("groupid", group_id))
         app.add_handler(MessageHandler(filters.Document.ALL, syllabus_document_upload))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
         app.add_handler(CallbackQueryHandler(callback_router))

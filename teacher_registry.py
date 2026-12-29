@@ -5,6 +5,7 @@ pending and suspended users can never select or write into a teacher database.
 """
 
 import json
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -52,6 +53,21 @@ def init_registry():
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_teacher_registry_status ON teachers(status, created_at)"
         )
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS teacher_group_link_codes (
+                code TEXT PRIMARY KEY,
+                teacher_id INTEGER NOT NULL REFERENCES teachers(telegram_id) ON DELETE CASCADE,
+                section TEXT NOT NULL CHECK(section IN ('A','B')),
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT,
+                used_chat_id INTEGER
+            )
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_group_link_teacher_section
+            ON teacher_group_link_codes(teacher_id, section, used_at)
+        """)
 
 
 def _account(row):
@@ -172,3 +188,65 @@ def teacher_counts():
             "SELECT status, COUNT(*) AS total FROM teachers GROUP BY status"
         ).fetchall()
     return {row["status"]: int(row["total"]) for row in rows}
+
+
+def issue_group_link_code(teacher_id, section, expires_at):
+    """Create a short, single-use group linking code for an approved teacher."""
+    if section not in {"A", "B"}:
+        raise ValueError("Section must be A or B.")
+    teacher_id = int(teacher_id)
+    now = _now()
+    with _connect() as connection:
+        teacher = connection.execute(
+            "SELECT status FROM teachers WHERE telegram_id=?", (teacher_id,)
+        ).fetchone()
+        if not teacher or teacher["status"] != "approved":
+            raise ValueError("Only an approved teacher can link a section group.")
+        connection.execute(
+            "UPDATE teacher_group_link_codes SET used_at=? WHERE teacher_id=? AND section=? AND used_at IS NULL",
+            (now, teacher_id, section),
+        )
+        connection.execute(
+            "DELETE FROM teacher_group_link_codes WHERE used_at IS NOT NULL OR expires_at < ?", (now,)
+        )
+        while True:
+            code = secrets.token_urlsafe(6)
+            try:
+                connection.execute(
+                    "INSERT INTO teacher_group_link_codes(code, teacher_id, section, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                    (code, teacher_id, section, now, expires_at),
+                )
+                break
+            except sqlite3.IntegrityError:
+                continue
+    return code
+
+
+def consume_group_link_code(code, used_chat_id, used_at):
+    """Atomically consume a valid, unexpired code and return its teacher/section."""
+    with _connect() as connection:
+        row = connection.execute("""
+            SELECT c.teacher_id, c.section
+            FROM teacher_group_link_codes c
+            JOIN teachers t ON t.telegram_id=c.teacher_id
+            WHERE c.code=? AND c.used_at IS NULL AND c.expires_at>=? AND t.status='approved'
+        """, (str(code), used_at)).fetchone()
+        if row is None:
+            return None
+        cursor = connection.execute("""
+            UPDATE teacher_group_link_codes SET used_at=?, used_chat_id=?
+            WHERE code=? AND used_at IS NULL AND expires_at>=?
+        """, (used_at, int(used_chat_id), str(code), used_at))
+        if cursor.rowcount != 1:
+            return None
+        return {"teacher_id": int(row["teacher_id"]), "section": row["section"]}
+
+
+def cancel_group_link_codes(teacher_id, section):
+    if section not in {"A", "B"}:
+        raise ValueError("Section must be A or B.")
+    with _connect() as connection:
+        connection.execute(
+            "UPDATE teacher_group_link_codes SET used_at=? WHERE teacher_id=? AND section=? AND used_at IS NULL",
+            (_now(), int(teacher_id), section),
+        )

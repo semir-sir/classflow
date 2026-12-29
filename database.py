@@ -47,6 +47,16 @@ def init_db(initial_balances=None):
             )
         """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS teacher_section_groups (
+                teacher_id INTEGER NOT NULL,
+                section TEXT NOT NULL CHECK(section IN ('A','B')),
+                chat_id INTEGER NOT NULL,
+                group_title TEXT NOT NULL,
+                linked_at TEXT NOT NULL,
+                PRIMARY KEY (teacher_id, section)
+            )
+        """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS confirmations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
@@ -323,6 +333,61 @@ def get_balances():
         rows = conn.execute("SELECT section, hours_remaining FROM balances").fetchall()
     values = {row["section"]: float(row["hours_remaining"]) for row in rows}
     return {"A": values.get("A", 0.0), "B": values.get("B", 0.0)}
+
+
+def get_section_group_links(teacher_id):
+    """Return links saved for one teacher in this teacher's isolated database."""
+    teacher_id = int(teacher_id)
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT section, chat_id, group_title, linked_at FROM teacher_section_groups WHERE teacher_id = ?",
+            (teacher_id,),
+        ).fetchall()
+    return {
+        row["section"]: {
+            "chat_id": int(row["chat_id"]),
+            "title": row["group_title"],
+            "linked_at": row["linked_at"],
+        }
+        for row in rows
+    }
+
+
+def get_teacher_section_groups(teacher_id):
+    """Return only a teacher's linked chat IDs, without any shared fallback."""
+    links = get_section_group_links(teacher_id)
+    return {section: links[section]["chat_id"] for section in links}
+
+
+def link_teacher_section_group(teacher_id, section, chat_id, group_title, linked_at):
+    teacher_id = int(teacher_id)
+    section = str(section).upper()
+    if section not in {"A", "B"}:
+        raise ValueError("Section must be A or B.")
+    title = " ".join(str(group_title or "Class group").split())[:200]
+    with connect() as conn:
+        conn.execute("""
+            INSERT INTO teacher_section_groups (teacher_id, section, chat_id, group_title, linked_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(teacher_id, section) DO UPDATE SET
+                chat_id=excluded.chat_id,
+                group_title=excluded.group_title,
+                linked_at=excluded.linked_at
+        """, (teacher_id, section, int(chat_id), title, str(linked_at)))
+    return get_section_group_links(teacher_id).get(section)
+
+
+def unlink_teacher_section_group(teacher_id, section):
+    teacher_id = int(teacher_id)
+    section = str(section).upper()
+    if section not in {"A", "B"}:
+        raise ValueError("Section must be A or B.")
+    with connect() as conn:
+        cursor = conn.execute(
+            "DELETE FROM teacher_section_groups WHERE teacher_id = ? AND section = ?",
+            (teacher_id, section),
+        )
+    return cursor.rowcount == 1
 
 def get_credit_analysis(section, baseline_hours=64.0):
     """Return balance, usage percentages, and active regular/makeup session count."""

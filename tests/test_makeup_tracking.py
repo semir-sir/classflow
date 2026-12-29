@@ -187,11 +187,11 @@ class MakeupTrackingTests(unittest.TestCase):
             "planned_datetime": "2026-10-28T04:30+03:00", "planned_duration_minutes": 90,
         }
         text, failures = asyncio.run(broadcast_scheduled_makeup(
-            bot, 6020889329, {"A": -1001, "B": -1002}, -1003,
+            bot, 6020889329, {"A": -1001, "B": -1002},
             obligation, "Africa/Addis_Ababa"
         ))
         self.assertEqual(failures, [])
-        self.assertEqual({chat_id for chat_id, _ in bot.messages}, {6020889329, -1003})
+        self.assertEqual({chat_id for chat_id, _ in bot.messages}, {6020889329, -1002})
         self.assertIn("2026-10-28 · 04:30–06:00", text)
         self.assertIn("Credit hour deducted successfully.", text)
         self.assertNotIn("each section", text)

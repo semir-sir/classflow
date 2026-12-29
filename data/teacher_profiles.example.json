@@ -3,30 +3,20 @@
     "name": "REPLACE_WITH_TEACHER_1_NAME",
     "course_name": "REPLACE_WITH_TEACHER_1_COURSE_NAME",
     "schedule": "data/timetable.json",
-    "section_group_ids": {
-      "A": "",
-      "B": ""
-    },
     "credit_hours": {
       "A": "REPLACE_WITH_TEACHER_1_SECTION_A_HOURS",
       "B": "REPLACE_WITH_TEACHER_1_SECTION_B_HOURS"
     },
-    "timezone": "Africa/Addis_Ababa",
-    "student_group_chat_id": ""
+    "timezone": "Africa/Addis_Ababa"
   },
   "REPLACE_WITH_TEACHER_2_TELEGRAM_ID": {
     "name": "REPLACE_WITH_TEACHER_2_NAME",
     "course_name": "REPLACE_WITH_TEACHER_2_COURSE_NAME",
     "schedule": "data/timetable.json",
-    "section_group_ids": {
-      "A": "",
-      "B": ""
-    },
     "credit_hours": {
       "A": "REPLACE_WITH_TEACHER_2_SECTION_A_HOURS",
       "B": "REPLACE_WITH_TEACHER_2_SECTION_B_HOURS"
     },
-    "timezone": "Africa/Addis_Ababa",
-    "student_group_chat_id": ""
+    "timezone": "Africa/Addis_Ababa"
   }
 }
