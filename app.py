@@ -180,6 +180,7 @@ def _load_teacher_profiles():
 
 
 TEACHER_PROFILES = _load_teacher_profiles()
+_INITIALIZED_TEACHER_DATABASES = set()
 
 
 def _profile_from_account(account):
@@ -251,6 +252,16 @@ def current_group_links():
     return database.get_section_group_links(current_teacher_id())
 
 
+def initialize_teacher_database(profile):
+    """Apply the idempotent additive schema setup once per tenant DB per process."""
+    path = Path(profile["database_path"]).resolve()
+    if path in _INITIALIZED_TEACHER_DATABASES:
+        return
+    with database.use_database(path):
+        init_db(profile["initial_balances"])
+    _INITIALIZED_TEACHER_DATABASES.add(path)
+
+
 async def _dispatch_for_teacher(handler, update, context):
     user = update.effective_user
     account = teacher_registry.get_teacher(user.id) if user else None
@@ -272,6 +283,7 @@ async def _dispatch_for_teacher(handler, update, context):
             await message.reply_text(denial)
         return
     profile = _profile_from_account(account)
+    initialize_teacher_database(profile)
     token = _ACTIVE_TEACHER.set(profile)
     try:
         with database.use_database(profile["database_path"]):
@@ -454,8 +466,8 @@ async def handle_group_start(message, context, code):
     profile = _profile_from_account(account)
     group_title = (getattr(chat, "title", None) or getattr(chat, "full_name", None) or "Telegram group").strip()
     group_title = group_title[:160]
+    initialize_teacher_database(profile)
     with database.use_database(profile["database_path"]):
-        init_db(profile["initial_balances"])
         database.link_teacher_section_group(
             claimed["teacher_id"], claimed["section"], chat.id, group_title, now
         )
@@ -772,8 +784,7 @@ async def handle_admin_callback(query, context):
             notice = "That teacher account no longer exists."
         elif action == "approve":
             profile = _profile_from_account(account)
-            with database.use_database(profile["database_path"]):
-                init_db(profile["initial_balances"])
+            initialize_teacher_database(profile)
             changed, account = teacher_registry.approve_teacher(teacher_id)
             if changed:
                 notice = f"Approved {account['name']}."
@@ -1674,6 +1685,7 @@ async def start_makeup_reminder_task(application: Application):
             for account in teacher_registry.list_teachers("approved"):
                 try:
                     profile = _profile_from_account(account)
+                    initialize_teacher_database(profile)
                     token = _ACTIVE_TEACHER.set(profile)
                     try:
                         with database.use_database(profile["database_path"]):
@@ -1736,9 +1748,11 @@ def main():
             teacher_registry.add_configured_teacher(
                 teacher_id, profile["name"], profile["course_name"], profile["initial_balances"]
             )
-        for profile in TEACHER_PROFILES.values():
-            with database.use_database(profile["database_path"]):
-                init_db(profile["initial_balances"])
+        # Registry accounts may predate the latest schema and use per-teacher
+        # database files not present in the static profile list. Migrate all
+        # approved accounts before Telegram handlers or reminder jobs start.
+        for account in teacher_registry.list_teachers("approved"):
+            initialize_teacher_database(_profile_from_account(account))
         app = (
             Application.builder()
             .token(BOT_TOKEN)

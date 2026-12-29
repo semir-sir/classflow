@@ -12,7 +12,7 @@ import database
 from timetable import next_occurrence_date
 
 
-TEACHER_ID = app.TEACHER_TELEGRAM_ID
+TEACHER_ID = next(iter(app.TEACHER_PROFILES))
 TIMEZONE = "Africa/Addis_Ababa"
 
 
@@ -93,8 +93,17 @@ class ConfirmationDateTests(unittest.TestCase):
             callback_query=query,
             effective_user=SimpleNamespace(id=TEACHER_ID),
         )
-        with patch.object(app, "datetime", FrozenDateTime):
-            asyncio.run(app.callback(update, context))
+        profile = {
+            "telegram_id": TEACHER_ID,
+            "timezone": TIMEZONE,
+            "initial_balances": {"A": 64.0, "B": 64.0},
+        }
+        token = app._ACTIVE_TEACHER.set(profile)
+        try:
+            with patch.object(app, "datetime", FrozenDateTime):
+                asyncio.run(app.callback.__wrapped__(update, context))
+        finally:
+            app._ACTIVE_TEACHER.reset(token)
 
     def test_tuesday_after_class_ends_creates_obligation_and_selects_next_tuesday(self):
         now = datetime(2026, 11, 3, 12, 0, tzinfo=ZoneInfo(TIMEZONE))
@@ -128,7 +137,7 @@ class ConfirmationDateTests(unittest.TestCase):
             "course_type": "system_analysis_design",
         }
         now = datetime(2026, 11, 2, 12, 0, tzinfo=ZoneInfo(TIMEZONE))
-        with patch.object(app, "SCHEDULE", [monday_session]):
+        with patch.object(app, "current_regular_sessions", return_value=[monday_session]):
             query, context, bot = self.choose_session(now, "insy2061-A-mon")
         self.assertIsNotNone(database.get_makeup_occurrence("insy2061-A-mon", "2026-11-02"))
         self.assertEqual(context.user_data["pending_confirm"]["class_date"], "2026-11-09")

@@ -1,6 +1,7 @@
 import ast
 import importlib
 import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,6 +12,90 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class DatabaseImportContractTests(unittest.TestCase):
+    def test_init_db_repairs_missing_tenant_tables_without_resetting_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            original_path = database.DB_PATH
+            database.DB_PATH = Path(folder) / "existing-teacher.sqlite3"
+            try:
+                database.init_db({"A": 64.0, "B": 64.0})
+                database.confirm_session(
+                    session_id="existing-session", day="Tuesday", class_date="2026-12-29",
+                    sections=["A"], duration_hours=2.0,
+                    confirmed_at="2026-12-29T09:00:00+03:00",
+                    course="System Analysis and Design", start="09:00", end="11:00",
+                )
+                with database.connect() as connection:
+                    connection.execute("DROP TABLE makeup_group_notifications")
+                    connection.execute("DROP TABLE makeup_obligations")
+                    connection.execute("DROP TABLE teacher_section_groups")
+
+                # This simulates an older tenant database missing tables added
+                # by newer bot versions. Initialization must repair it additively.
+                database.init_db({"A": 999.0, "B": 999.0})
+
+                with database.connect() as connection:
+                    tables = {
+                        row["name"] for row in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                    columns = {
+                        row["name"] for row in connection.execute(
+                            "PRAGMA table_info(makeup_obligations)"
+                        )
+                    }
+                    notification_fk_tables = {
+                        row["table"] for row in connection.execute(
+                            "PRAGMA foreign_key_list(makeup_group_notifications)"
+                        )
+                    }
+
+                self.assertTrue({
+                    "teacher_section_groups", "makeup_obligations",
+                    "makeup_group_notifications", "confirmations", "balances",
+                }.issubset(tables))
+                self.assertTrue({
+                    "reminder_date", "reminder_attempted_at", "reminder_sent_at",
+                    "reminder_error", "planned_duration_minutes",
+                }.issubset(columns))
+                self.assertIn("makeup_obligations", notification_fk_tables)
+                self.assertEqual(database.get_balances(), {"A": 62.0, "B": 64.0})
+                self.assertIsNotNone(database.get_confirmation("existing-session", "2026-12-29"))
+
+                database.link_teacher_section_group(
+                    424242, "A", -123456789, "Section A Test Group", "2026-12-29T09:00:00+03:00"
+                )
+                self.assertEqual(database.get_teacher_section_groups(424242), {"A": -123456789})
+            finally:
+                database.DB_PATH = original_path
+
+    def test_teacher_database_initializes_before_link_queries(self):
+        import app
+
+        with tempfile.TemporaryDirectory() as folder:
+            profile = {
+                "telegram_id": 424242,
+                "database_path": Path(folder) / "tenant.sqlite3",
+                "initial_balances": {"A": 64.0, "B": 64.0},
+            }
+            path = profile["database_path"].resolve()
+            app._INITIALIZED_TEACHER_DATABASES.discard(path)
+            try:
+                app.initialize_teacher_database(profile)
+                with database.use_database(path):
+                    self.assertEqual(database.get_teacher_section_groups(424242), {})
+                    with database.connect() as connection:
+                        tables = {
+                            row["name"] for row in connection.execute(
+                                "SELECT name FROM sqlite_master WHERE type='table'"
+                            )
+                        }
+                self.assertIn("teacher_section_groups", tables)
+                self.assertIn("makeup_obligations", tables)
+                self.assertIn("makeup_group_notifications", tables)
+            finally:
+                app._INITIALIZED_TEACHER_DATABASES.discard(path)
+
     def test_all_project_database_imports_are_defined(self):
         imported = set()
         for module_name in ("app.py", "makeup.py"):
